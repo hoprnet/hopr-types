@@ -526,15 +526,19 @@ impl MultiGauge {
 // ---------------------------------------------------------------------------
 
 /// Live series of an observable family, keyed by label values.
-type LiveSeries<T> = Arc<RwLock<HashMap<Vec<String>, T>>>;
+///
+/// Values are atomics so that updating an existing series takes only the read lock: the map is
+/// shared by every series of the family, and some families are updated per packet.
+type LiveSeries<A> = Arc<RwLock<HashMap<Vec<String>, A>>>;
 
 /// Reports every live series of a family to an observable instrument's callback.
 ///
 /// Holds the map weakly: the SDK offers no way to unregister a callback, so a family that was
 /// dropped must stop reporting through its callback on its own.
-fn observe_live_series<T: Copy>(
+fn observe_live_series<A, T>(
     keys: &[String],
-    series: &Weak<RwLock<HashMap<Vec<String>, T>>>,
+    series: &Weak<RwLock<HashMap<Vec<String>, A>>>,
+    load: fn(&A) -> T,
     observer: &dyn AsyncInstrument<T>,
 ) {
     let Some(series) = series.upgrade() else {
@@ -549,7 +553,7 @@ fn observe_live_series<T: Copy>(
             .zip(values)
             .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
             .collect();
-        observer.observe(*value, &attrs);
+        observer.observe(load(value), &attrs);
     }
 }
 
@@ -560,6 +564,43 @@ fn observe_live_series<T: Copy>(
 fn label_key(labels: &[String], label_values: &[&str]) -> Option<Vec<String>> {
     (labels.len() == label_values.len())
         .then(|| label_values.iter().map(|s| s.to_string()).collect())
+}
+
+/// Applies `f` to the series of `label_values`, creating it with `new` if it is not live.
+///
+/// Ignores `label_values` that do not have exactly one value per label.
+fn update_series<A>(
+    labels: &[String],
+    series: &RwLock<HashMap<Vec<String>, A>>,
+    label_values: &[&str],
+    new: fn() -> A,
+    f: impl FnOnce(&A),
+) {
+    let Some(key) = label_key(labels, label_values) else {
+        return;
+    };
+    if let Ok(live) = series.read()
+        && let Some(value) = live.get(&key)
+    {
+        f(value);
+        return;
+    }
+    if let Ok(mut live) = series.write() {
+        f(live.entry(key).or_insert_with(new));
+    }
+}
+
+/// Removes the series of `label_values`, if it is live.
+fn remove_series<A>(
+    labels: &[String],
+    series: &RwLock<HashMap<Vec<String>, A>>,
+    label_values: &[&str],
+) {
+    if let Some(key) = label_key(labels, label_values)
+        && let Ok(mut live) = series.write()
+    {
+        live.remove(&key);
+    }
 }
 
 /// A vector of gauges whose series can be removed.
@@ -573,7 +614,7 @@ fn label_key(labels: &[String], label_values: &[&str]) -> Option<Vec<String>> {
 pub struct ObservableMultiGauge {
     name: String,
     labels: Vec<String>,
-    series: LiveSeries<f64>,
+    series: LiveSeries<AtomicF64>,
     _gauge: ObservableGauge<f64>,
 }
 
@@ -586,13 +627,15 @@ impl ObservableMultiGauge {
             ));
         }
         let labels: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
-        let series = LiveSeries::<f64>::default();
+        let series = LiveSeries::<AtomicF64>::default();
         let gauge = {
             let (keys, series) = (labels.clone(), Arc::downgrade(&series));
             meter_for_metric(name)
                 .f64_observable_gauge(name.to_string())
                 .with_description(description.to_string())
-                .with_callback(move |observer| observe_live_series(&keys, &series, observer))
+                .with_callback(move |observer| {
+                    observe_live_series(&keys, &series, AtomicF64::load, observer)
+                })
                 .build()
         };
         Ok(Self {
@@ -603,22 +646,23 @@ impl ObservableMultiGauge {
         })
     }
 
-    fn update(&self, label_values: &[&str], f: impl FnOnce(&mut f64)) {
-        if let Ok(mut series) = self.series.write()
-            && let Some(key) = label_key(&self.labels, label_values)
-        {
-            f(series.entry(key).or_insert(0.0));
-        }
+    fn update(&self, label_values: &[&str], f: impl FnOnce(&AtomicF64)) {
+        let new = || AtomicF64::new(0.0);
+        update_series(&self.labels, &self.series, label_values, new, f);
     }
 
     /// Increments gauge with given labels by the given number, creating its series at 0 if needed.
     pub fn increment(&self, label_values: &[&str], by: f64) {
-        self.update(label_values, |v| *v += by);
+        self.update(label_values, |v| {
+            v.fetch_add(by);
+        });
     }
 
     /// Decrements gauge with given labels by the given number, creating its series at 0 if needed.
     pub fn decrement(&self, label_values: &[&str], by: f64) {
-        self.update(label_values, |v| *v -= by);
+        self.update(label_values, |v| {
+            v.fetch_add(-by);
+        });
     }
 
     /// Sets gauge with given labels to the given value.
@@ -626,22 +670,22 @@ impl ObservableMultiGauge {
     /// Like every update of this family, it ignores `label_values` that do not have exactly one
     /// value per label.
     pub fn set(&self, label_values: &[&str], value: f64) {
-        self.update(label_values, |v| *v = value);
+        self.update(label_values, |v| {
+            v.swap(value);
+        });
     }
 
     /// Retrieves the value of the specified gauge, or `None` when its series is not live.
     pub fn get(&self, label_values: &[&str]) -> Option<f64> {
         let series = self.series.read().ok()?;
-        series.get(&label_key(&self.labels, label_values)?).copied()
+        series
+            .get(&label_key(&self.labels, label_values)?)
+            .map(AtomicF64::load)
     }
 
     /// Removes the series with the given labels; the next collection no longer exports it.
     pub fn remove(&self, label_values: &[&str]) {
-        if let Ok(mut series) = self.series.write()
-            && let Some(key) = label_key(&self.labels, label_values)
-        {
-            series.remove(&key);
-        }
+        remove_series(&self.labels, &self.series, label_values);
     }
 
     /// Returns the name of the gauge vector given at construction.
@@ -663,7 +707,7 @@ impl ObservableMultiGauge {
 pub struct ObservableMultiCounter {
     name: String,
     labels: Vec<String>,
-    series: LiveSeries<u64>,
+    series: LiveSeries<AtomicU64>,
     _ctr: ObservableCounter<u64>,
 }
 
@@ -676,13 +720,15 @@ impl ObservableMultiCounter {
             ));
         }
         let labels: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
-        let series = LiveSeries::<u64>::default();
+        let series = LiveSeries::<AtomicU64>::default();
         let ctr = {
             let (keys, series) = (labels.clone(), Arc::downgrade(&series));
             meter_for_metric(name)
                 .u64_observable_counter(name.to_string())
                 .with_description(description.to_string())
-                .with_callback(move |observer| observe_live_series(&keys, &series, observer))
+                .with_callback(move |observer| {
+                    observe_live_series(&keys, &series, |v| v.load(Ordering::Relaxed), observer)
+                })
                 .build()
         };
         Ok(Self {
@@ -697,12 +743,10 @@ impl ObservableMultiCounter {
     ///
     /// Ignores `label_values` that do not have exactly one value per label.
     pub fn increment_by(&self, label_values: &[&str], by: u64) {
-        if let Ok(mut series) = self.series.write()
-            && let Some(key) = label_key(&self.labels, label_values)
-        {
-            let v = series.entry(key).or_insert(0);
-            *v = v.saturating_add(by);
-        }
+        let new = || AtomicU64::new(0);
+        update_series(&self.labels, &self.series, label_values, new, |v| {
+            v.fetch_add(by, Ordering::Relaxed);
+        });
     }
 
     /// Increments counter with given labels by 1.
@@ -713,16 +757,14 @@ impl ObservableMultiCounter {
     /// Retrieves the value of the specified counter, or `None` when its series is not live.
     pub fn get(&self, label_values: &[&str]) -> Option<u64> {
         let series = self.series.read().ok()?;
-        series.get(&label_key(&self.labels, label_values)?).copied()
+        series
+            .get(&label_key(&self.labels, label_values)?)
+            .map(|v| v.load(Ordering::Relaxed))
     }
 
     /// Removes the series with the given labels; the next collection no longer exports it.
     pub fn remove(&self, label_values: &[&str]) {
-        if let Ok(mut series) = self.series.write()
-            && let Some(key) = label_key(&self.labels, label_values)
-        {
-            series.remove(&key);
-        }
+        remove_series(&self.labels, &self.series, label_values);
     }
 
     /// Returns the name of the counter vector given at construction.
