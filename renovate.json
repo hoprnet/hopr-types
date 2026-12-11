@@ -35,6 +35,24 @@
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "cargo dependencies",
       "commitMessageTopic": "Cargo dependencies"
+    },
+    {
+      "description": "Keep multiaddr and libp2p-identity on the pair libp2p 0.56 uses (0.18 and 0.2). hopr-types re-exports Multiaddr and PeerId, and hoprnet, hopr-impls and hopr-utilities build on libp2p 0.56, so a newer pair breaks them with mismatched types. Move them together with libp2p across the org.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["multiaddr", "libp2p-identity"],
+      "enabled": false
+    },
+    {
+      "description": "Keep opentelemetry, opentelemetry_sdk and opentelemetry-prometheus-text-exporter on the line hoprd, hoprnet and edge-client use (0.32 and 0.3). init_with_provider takes SdkMeterProvider and PrometheusExporter, so a different line breaks every caller. Move them together across the org.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["opentelemetry", "opentelemetry_sdk", "opentelemetry-prometheus-text-exporter"],
+      "enabled": false
+    },
+    {
+      "description": "Keep secp256k1 on the version the other hopr crates lock (0.31), so consumers build one copy. Move it together across the org.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["secp256k1"],
+      "enabled": false
     }
   ],
   "lockFileMaintenance": {
