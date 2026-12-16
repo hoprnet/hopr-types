@@ -1,5 +1,8 @@
+use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
+use std::hash::{Hash, Hasher};
 
+use crate::primitive::errors::ProbabilityError;
 use crate::primitive::prelude::GeneralError;
 
 /// Unsigned integer (`usize`) that has an explicit upper bound.
@@ -156,7 +159,7 @@ impl<const B: usize> From<BoundedSize<B>> for usize {
 ///
 /// [`new`](Self::new) and [`TryFrom<f64>`] reject `NaN`, both infinities, and every value outside
 /// the interval, so a `Probability` needs no clamp and no NaN check downstream. Deserialization
-/// behind the `serde` feature validates the same way; serialization stays a plain `f64`.
+/// behind the `serde` feature validates the same way. Serialization stays a plain `f64`.
 ///
 /// ```
 /// use hopr_types::primitive::bounded::Probability;
@@ -164,9 +167,9 @@ impl<const B: usize> From<BoundedSize<B>> for usize {
 /// let half = Probability::new(0.5)?;
 /// assert_eq!(half.get(), 0.5);
 /// assert!(Probability::try_from(1.5).is_err());
-/// # Ok::<(), hopr_types::primitive::errors::GeneralError>(())
+/// # Ok::<(), hopr_types::primitive::errors::ProbabilityError>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "f64"))]
 pub struct Probability(f64);
@@ -186,40 +189,74 @@ impl Probability {
     ///
     /// Accepts `-0.0` because it compares equal to zero, and normalizes it to `0.0`. Rejects
     /// `NaN` and both infinities.
-    pub const fn new(value: f64) -> Result<Self, GeneralError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbabilityError`] when `value` is `NaN`, infinite, or outside `[0.0, 1.0]`.
+    pub const fn new(value: f64) -> Result<Self, ProbabilityError> {
         if value >= 0.0 && value <= 1.0 {
             // Adding zero folds `-0.0` into `0.0` so the representation is unique.
             Ok(Self(value + 0.0))
         } else {
-            Err(GeneralError::InvalidInput)
+            Err(ProbabilityError(value))
         }
     }
 
     /// Returns the midpoint of `self` and `other`.
     ///
     /// The midpoint of two values in `[0.0, 1.0]` is itself in the range, so no validation applies.
+    #[must_use]
     pub const fn avg(self, other: Self) -> Self {
         Self((self.0 + other.0) / 2.0)
     }
 
     /// Returns the larger of `self` and `other`.
+    #[must_use]
     pub const fn max(self, other: Self) -> Self {
         if other.0 > self.0 { other } else { self }
     }
 
     /// Returns the smaller of `self` and `other`.
+    #[must_use]
     pub const fn min(self, other: Self) -> Self {
         if other.0 < self.0 { other } else { self }
     }
 
     /// Returns the underlying `f64`, guaranteed to lie in `[0.0, 1.0]`.
+    #[must_use]
     pub const fn get(self) -> f64 {
         self.0
     }
 }
 
+impl Eq for Probability {}
+
+impl Ord for Probability {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Probability {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for Probability {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl Display for Probability {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 impl TryFrom<f64> for Probability {
-    type Error = GeneralError;
+    type Error = ProbabilityError;
 
     fn try_from(value: f64) -> Result<Self, Self::Error> {
         Self::new(value)
@@ -303,10 +340,15 @@ impl<T: Default + Copy, const N: usize> From<BoundedVec<T, N>> for [T; N] {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
     use anyhow::Context;
+    #[cfg(feature = "serde")]
+    use serde::Deserialize;
 
     use crate::primitive::bounded::{BoundedSize, BoundedVec, Probability};
-    use crate::primitive::errors::GeneralError;
 
     #[test]
     fn bounded_size_should_not_allow_bigger_numbers() {
@@ -349,6 +391,11 @@ mod tests {
                 "TryFrom must accept {value}"
             );
         }
+
+        assert!(
+            Probability::new(-0.0).is_ok_and(|probability| probability.get().is_sign_positive()),
+            "-0.0 must be normalized to positive zero"
+        );
     }
 
     #[test]
@@ -362,16 +409,24 @@ mod tests {
             -12323.0,
             12323.0,
         ] {
+            let error = Probability::new(value).err().unwrap_or_else(|| {
+                panic!("new must reject {value}");
+            });
             assert_eq!(
-                Probability::new(value),
-                Err(GeneralError::InvalidInput),
-                "new must reject {value}"
+                error.value().to_bits(),
+                value.to_bits(),
+                "the error must report the rejected value"
             );
             assert!(
                 Probability::try_from(value).is_err(),
                 "TryFrom must reject {value}"
             );
         }
+
+        assert!(
+            matches!(Probability::new(2.0), Err(error) if error.value() == 2.0),
+            "the error must report the rejected value"
+        );
     }
 
     #[test]
@@ -390,6 +445,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn probability_should_order_totally() {
+        let ascending = [
+            Probability::ZERO,
+            Probability::new(0.25).unwrap(),
+            Probability::new(0.5).unwrap(),
+            Probability::new(0.75).unwrap(),
+            Probability::ONE,
+        ];
+        assert!(ascending.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let mut shuffled = ascending;
+        shuffled.reverse();
+        shuffled.sort();
+        assert_eq!(shuffled, ascending);
+    }
+
+    #[test]
+    fn probability_should_hash_and_display_its_value() -> anyhow::Result<()> {
+        let probability = Probability::new(0.5).context("0.5 is a valid probability")?;
+
+        let mut hasher = DefaultHasher::new();
+        probability.hash(&mut hasher);
+
+        let mut expected = DefaultHasher::new();
+        probability.get().to_bits().hash(&mut expected);
+
+        assert_eq!(hasher.finish(), expected.finish());
+        assert_eq!(probability.to_string(), probability.get().to_string());
+
+        let set: HashSet<Probability> = [probability].into_iter().collect();
+        assert!(set.contains(&probability));
+        Ok(())
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn probability_should_serialize_as_a_bare_f64() -> anyhow::Result<()> {
@@ -403,5 +493,18 @@ mod tests {
         assert!(serde_json::from_str::<Probability>("1.5").is_err());
         assert!(serde_json::from_str::<Probability>("-0.5").is_err());
         Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn probability_should_reject_non_finite_deserialization() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let deserializer =
+                serde::de::value::F64Deserializer::<serde::de::value::Error>::new(value);
+            assert!(
+                Probability::deserialize(deserializer).is_err(),
+                "deserialization must reject {value}"
+            );
+        }
     }
 }
