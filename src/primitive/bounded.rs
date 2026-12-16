@@ -152,10 +152,8 @@ impl<const B: usize> From<BoundedSize<B>> for usize {
 
 /// A value in the closed interval `[0.0, 1.0]`.
 ///
-/// The interval is closed: `0.0` and `1.0` are both valid and carry meaning. Zero is a real
-/// observation or setting, such as a measured-dead stream, a zero rate, a zero penalty, or an
-/// unusable peer. One is a fully healthy or fully successful one. `-0.0` compares equal to zero
-/// and is accepted.
+/// The interval is closed: `0.0` and `1.0` are both valid and carry meaning. `-0.0` compares
+/// equal to zero and is accepted.
 ///
 /// [`new`](Self::new) and [`TryFrom<f64>`] reject `NaN`, both infinities, and every value outside
 /// the interval, so a `Probability` needs no clamp and no NaN check downstream. Deserialization
