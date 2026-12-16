@@ -168,9 +168,19 @@ impl<const B: usize> From<BoundedSize<B>> for usize {
 /// # Ok::<(), hopr_types::primitive::errors::ProbabilityError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "f64"))]
 pub struct Probability(f64);
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Probability {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_f64(self.0)
+    }
+}
 
 impl Probability {
     /// Zero, the inclusive lower endpoint.
@@ -490,6 +500,19 @@ mod tests {
         );
         assert!(serde_json::from_str::<Probability>("1.5").is_err());
         assert!(serde_json::from_str::<Probability>("-0.5").is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn probability_should_round_trip_through_a_binary_format() -> anyhow::Result<()> {
+        let probability = Probability::new(0.25).context("0.25 is a valid probability")?;
+        let encoded = postcard::to_allocvec(&probability).context("serialization must succeed")?;
+        assert_eq!(
+            postcard::from_bytes::<Probability>(&encoded)
+                .context("deserialization must succeed")?,
+            probability
+        );
         Ok(())
     }
 
