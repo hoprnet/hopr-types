@@ -364,6 +364,48 @@ impl From<(SimplePseudonym, NonZeroU32)> for PixAddressId {
     }
 }
 
+/// Identifies a PIX deposit pool by its id in the pool registry (RFC-0012).
+///
+/// The Entry names the pool when it opens a PIX Session, and the deposits of that Session
+/// exist in that pool only. The default is the [original](Self::ORIGINAL) pool.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct PixPoolId(u8);
+
+impl PixPoolId {
+    /// The network's original deposit pool, which a Session that names no pool uses.
+    pub const ORIGINAL: Self = Self(0);
+
+    /// Creates the identifier of the pool registered under `id`.
+    pub const fn new(id: u8) -> Self {
+        Self(id)
+    }
+
+    /// Returns the registry id of the pool.
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for PixPoolId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<u8> for PixPoolId {
+    fn from(id: u8) -> Self {
+        Self::new(id)
+    }
+}
+
+impl From<PixPoolId> for u8 {
+    fn from(pool: PixPoolId) -> Self {
+        pool.get()
+    }
+}
+
 #[cfg(test)]
 mod pix_address_id_tests {
     use super::*;
@@ -456,6 +498,41 @@ mod pix_address_id_tests {
         // Neither must a wrong length
         let encoded = serde_json::to_vec(&bytes[..PixAddressId::SIZE - 1].to_vec())?;
         assert!(serde_json::from_slice::<PixAddressId>(&encoded).is_err());
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pix_pool_id_tests {
+    use super::*;
+
+    #[test]
+    fn pix_pool_id_defaults_to_the_original_pool() {
+        assert_eq!(PixPoolId::default(), PixPoolId::ORIGINAL);
+        assert_eq!(PixPoolId::ORIGINAL.get(), 0);
+    }
+
+    #[test]
+    fn pix_pool_id_round_trips_through_its_registry_id() {
+        for id in [0, 1, 0x80, u8::MAX] {
+            let pool = PixPoolId::new(id);
+
+            assert_eq!(pool.get(), id);
+            assert_eq!(PixPoolId::from(id), pool);
+            assert_eq!(u8::from(pool), id);
+            assert_eq!(pool.to_string(), id.to_string());
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn pix_pool_id_serde_is_the_plain_registry_id() -> anyhow::Result<()> {
+        let pool = PixPoolId::new(7);
+
+        assert_eq!(serde_json::to_string(&pool)?, "7");
+        assert_eq!(serde_json::from_str::<PixPoolId>("7")?, pool);
+        assert!(serde_json::from_str::<PixPoolId>("256").is_err());
 
         Ok(())
     }
