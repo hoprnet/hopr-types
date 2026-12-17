@@ -1,11 +1,17 @@
-use std::sync::{
-    OnceLock, RwLock,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, OnceLock, RwLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use opentelemetry::{
     KeyValue,
-    metrics::{Counter, Gauge, Histogram, MeterProvider as _},
+    metrics::{
+        AsyncInstrument, Counter, Gauge, Histogram, MeterProvider as _, ObservableCounter,
+        ObservableGauge,
+    },
 };
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 
@@ -516,6 +522,263 @@ impl MultiGauge {
 }
 
 // ---------------------------------------------------------------------------
+// Observable families
+// ---------------------------------------------------------------------------
+
+/// Live series of an observable family, keyed by label values.
+///
+/// Values are atomics so that updating an existing series takes only the read lock: the map is
+/// shared by every series of the family, and some families are updated per packet.
+type LiveSeries<A> = Arc<RwLock<HashMap<Vec<String>, A>>>;
+
+/// Reports every live series of a family to an observable instrument's callback.
+///
+/// Holds the map weakly: the SDK offers no way to unregister a callback, so a family that was
+/// dropped must stop reporting through its callback on its own.
+fn observe_live_series<A, T>(
+    keys: &[String],
+    series: &Weak<RwLock<HashMap<Vec<String>, A>>>,
+    load: fn(&A) -> T,
+    observer: &dyn AsyncInstrument<T>,
+) {
+    let Some(series) = series.upgrade() else {
+        return;
+    };
+    let Ok(series) = series.read() else {
+        return;
+    };
+    for (values, value) in series.iter() {
+        let attrs: Vec<KeyValue> = keys
+            .iter()
+            .zip(values)
+            .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
+            .collect();
+        observer.observe(load(value), &attrs);
+    }
+}
+
+/// The series key of `label_values`, or `None` unless there is exactly one value per label.
+///
+/// A key of the wrong length would be exported under a truncated label set, colliding with other
+/// series, and could never be removed by a correctly sized call.
+fn label_key(labels: &[String], label_values: &[&str]) -> Option<Vec<String>> {
+    (labels.len() == label_values.len())
+        .then(|| label_values.iter().map(|s| s.to_string()).collect())
+}
+
+/// Applies `f` to the series of `label_values`, creating it with `new` if it is not live.
+///
+/// Ignores `label_values` that do not have exactly one value per label.
+fn update_series<A>(
+    labels: &[String],
+    series: &RwLock<HashMap<Vec<String>, A>>,
+    label_values: &[&str],
+    new: fn() -> A,
+    f: impl FnOnce(&A),
+) {
+    let Some(key) = label_key(labels, label_values) else {
+        return;
+    };
+    if let Ok(live) = series.read()
+        && let Some(value) = live.get(&key)
+    {
+        f(value);
+        return;
+    }
+    if let Ok(mut live) = series.write() {
+        f(live.entry(key).or_insert_with(new));
+    }
+}
+
+/// Removes the series of `label_values`, if it is live.
+fn remove_series<A>(
+    labels: &[String],
+    series: &RwLock<HashMap<Vec<String>, A>>,
+    label_values: &[&str],
+) {
+    if let Some(key) = label_key(labels, label_values)
+        && let Ok(mut live) = series.write()
+    {
+        live.remove(&key);
+    }
+}
+
+/// A vector of gauges whose series can be removed.
+///
+/// [`MultiGauge`] keeps every series it ever recorded, and the SDK caps an instrument at 2000
+/// series: past that, new label values are folded into one `otel.metric.overflow` series. That is
+/// fine for labels with a closed set of values and wrong for labels that come and go, such as a
+/// session id. This family reports its live series from an observable callback at each collection
+/// instead, so a series [removed](Self::remove) is absent from the next export and frees its place
+/// under the limit. Its exported series are bounded by how many are live at once.
+pub struct ObservableMultiGauge {
+    name: String,
+    labels: Vec<String>,
+    series: LiveSeries<AtomicF64>,
+    _gauge: ObservableGauge<f64>,
+}
+
+impl ObservableMultiGauge {
+    /// Creates a new vector of gauges with given name, description and labels.
+    pub fn new(name: &str, description: &str, labels: &[&str]) -> MetricResult<Self> {
+        if labels.is_empty() {
+            return Err(MetricError(
+                "at least a single label must be specified".into(),
+            ));
+        }
+        let labels: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
+        let series = LiveSeries::<AtomicF64>::default();
+        let gauge = {
+            let (keys, series) = (labels.clone(), Arc::downgrade(&series));
+            meter_for_metric(name)
+                .f64_observable_gauge(name.to_string())
+                .with_description(description.to_string())
+                .with_callback(move |observer| {
+                    observe_live_series(&keys, &series, AtomicF64::load, observer)
+                })
+                .build()
+        };
+        Ok(Self {
+            name: name.to_string(),
+            labels,
+            series,
+            _gauge: gauge,
+        })
+    }
+
+    fn update(&self, label_values: &[&str], f: impl FnOnce(&AtomicF64)) {
+        let new = || AtomicF64::new(0.0);
+        update_series(&self.labels, &self.series, label_values, new, f);
+    }
+
+    /// Increments gauge with given labels by the given number, creating its series at 0 if needed.
+    pub fn increment(&self, label_values: &[&str], by: f64) {
+        self.update(label_values, |v| {
+            v.fetch_add(by);
+        });
+    }
+
+    /// Decrements gauge with given labels by the given number, creating its series at 0 if needed.
+    pub fn decrement(&self, label_values: &[&str], by: f64) {
+        self.update(label_values, |v| {
+            v.fetch_add(-by);
+        });
+    }
+
+    /// Sets gauge with given labels to the given value.
+    ///
+    /// Like every update of this family, it ignores `label_values` that do not have exactly one
+    /// value per label.
+    pub fn set(&self, label_values: &[&str], value: f64) {
+        self.update(label_values, |v| {
+            v.swap(value);
+        });
+    }
+
+    /// Retrieves the value of the specified gauge, or `None` when its series is not live.
+    pub fn get(&self, label_values: &[&str]) -> Option<f64> {
+        let series = self.series.read().ok()?;
+        series
+            .get(&label_key(&self.labels, label_values)?)
+            .map(AtomicF64::load)
+    }
+
+    /// Removes the series with the given labels; the next collection no longer exports it.
+    pub fn remove(&self, label_values: &[&str]) {
+        remove_series(&self.labels, &self.series, label_values);
+    }
+
+    /// Returns the name of the gauge vector given at construction.
+    pub fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    /// Returns the labels of the gauges given at construction.
+    pub fn labels(&self) -> Vec<&str> {
+        self.labels.iter().map(String::as_str).collect()
+    }
+}
+
+/// A vector of monotonic counters whose series can be removed.
+///
+/// The counter counterpart of [`ObservableMultiGauge`]; see there for why. A removed series is no
+/// longer exported, and incrementing its labels again starts a new series from zero, which a
+/// Prometheus `rate()` reads as a counter reset.
+pub struct ObservableMultiCounter {
+    name: String,
+    labels: Vec<String>,
+    series: LiveSeries<AtomicU64>,
+    _ctr: ObservableCounter<u64>,
+}
+
+impl ObservableMultiCounter {
+    /// Creates a new vector of counters with given name, description and labels.
+    pub fn new(name: &str, description: &str, labels: &[&str]) -> MetricResult<Self> {
+        if labels.is_empty() {
+            return Err(MetricError(
+                "at least a single label must be specified".into(),
+            ));
+        }
+        let labels: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
+        let series = LiveSeries::<AtomicU64>::default();
+        let ctr = {
+            let (keys, series) = (labels.clone(), Arc::downgrade(&series));
+            meter_for_metric(name)
+                .u64_observable_counter(name.to_string())
+                .with_description(description.to_string())
+                .with_callback(move |observer| {
+                    observe_live_series(&keys, &series, |v| v.load(Ordering::Relaxed), observer)
+                })
+                .build()
+        };
+        Ok(Self {
+            name: name.to_string(),
+            labels,
+            series,
+            _ctr: ctr,
+        })
+    }
+
+    /// Increments counter with given labels by the given number.
+    ///
+    /// Ignores `label_values` that do not have exactly one value per label.
+    pub fn increment_by(&self, label_values: &[&str], by: u64) {
+        let new = || AtomicU64::new(0);
+        update_series(&self.labels, &self.series, label_values, new, |v| {
+            v.fetch_add(by, Ordering::Relaxed);
+        });
+    }
+
+    /// Increments counter with given labels by 1.
+    pub fn increment(&self, label_values: &[&str]) {
+        self.increment_by(label_values, 1);
+    }
+
+    /// Retrieves the value of the specified counter, or `None` when its series is not live.
+    pub fn get(&self, label_values: &[&str]) -> Option<u64> {
+        let series = self.series.read().ok()?;
+        series
+            .get(&label_key(&self.labels, label_values)?)
+            .map(|v| v.load(Ordering::Relaxed))
+    }
+
+    /// Removes the series with the given labels; the next collection no longer exports it.
+    pub fn remove(&self, label_values: &[&str]) {
+        remove_series(&self.labels, &self.series, label_values);
+    }
+
+    /// Returns the name of the counter vector given at construction.
+    pub fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    /// Returns the labels of the counters given at construction.
+    pub fn labels(&self) -> Vec<&str> {
+        self.labels.iter().map(String::as_str).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Timer
 // ---------------------------------------------------------------------------
 
@@ -673,6 +936,134 @@ mod tests {
     use anyhow::Context;
 
     use super::*;
+
+    #[test]
+    fn observable_families_stop_exporting_a_removed_series() -> anyhow::Result<()> {
+        let gauge = ObservableMultiGauge::new("otel_obs_gauge", "test", &["session_id"])?;
+        let ctr = ObservableMultiCounter::new("otel_obs_ctr", "test", &["session_id"])?;
+        gauge.set(&["a"], 3.5);
+        gauge.set(&["b"], 7.0);
+        ctr.increment_by(&["a"], 4);
+        ctr.increment(&["b"]);
+
+        let metrics = gather_all_metrics().context("gather_all_metrics")?;
+        assert_eq!(
+            3.5,
+            exported_value(&metrics, "otel_obs_gauge", &[("session_id", "a")])?
+        );
+        assert_eq!(
+            4.0,
+            exported_value(&metrics, "otel_obs_ctr", &[("session_id", "a")])?
+        );
+
+        gauge.remove(&["a"]);
+        ctr.remove(&["a"]);
+        assert_eq!(None, gauge.get(&["a"]));
+        assert_eq!(None, ctr.get(&["a"]));
+
+        let metrics = gather_all_metrics().context("gather_all_metrics")?;
+        assert!(exported_value(&metrics, "otel_obs_gauge", &[("session_id", "a")]).is_err());
+        assert!(exported_value(&metrics, "otel_obs_ctr", &[("session_id", "a")]).is_err());
+        assert_eq!(
+            7.0,
+            exported_value(&metrics, "otel_obs_gauge", &[("session_id", "b")])?
+        );
+        assert_eq!(
+            1.0,
+            exported_value(&metrics, "otel_obs_ctr", &[("session_id", "b")])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn observable_families_stop_exporting_once_dropped() -> anyhow::Result<()> {
+        let gauge = ObservableMultiGauge::new("otel_obs_dropped_gauge", "test", &["session_id"])?;
+        let ctr = ObservableMultiCounter::new("otel_obs_dropped_ctr", "test", &["session_id"])?;
+        gauge.set(&["a"], 1.0);
+        ctr.increment(&["a"]);
+        let metrics = gather_all_metrics().context("gather_all_metrics")?;
+        assert_eq!(
+            1.0,
+            exported_value(&metrics, "otel_obs_dropped_gauge", &[("session_id", "a")])?
+        );
+        assert_eq!(
+            1.0,
+            exported_value(&metrics, "otel_obs_dropped_ctr", &[("session_id", "a")])?
+        );
+
+        drop(gauge);
+        drop(ctr);
+        let metrics = gather_all_metrics().context("gather_all_metrics")?;
+        assert!(
+            exported_value(&metrics, "otel_obs_dropped_gauge", &[("session_id", "a")]).is_err()
+        );
+        assert!(exported_value(&metrics, "otel_obs_dropped_ctr", &[("session_id", "a")]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn observable_families_ignore_label_values_of_the_wrong_length() -> anyhow::Result<()> {
+        let gauge = ObservableMultiGauge::new("otel_obs_arity_gauge", "test", &["session_id"])?;
+        let ctr = ObservableMultiCounter::new("otel_obs_arity_ctr", "test", &["session_id"])?;
+        gauge.set(&["a"], 2.0);
+        gauge.set(&["a", "x"], 9.0);
+        gauge.increment(&[], 9.0);
+        ctr.increment_by(&["a"], 2);
+        ctr.increment_by(&["a", "x"], 9);
+
+        assert_eq!(None, gauge.get(&["a", "x"]));
+        assert_eq!(None, ctr.get(&["a", "x"]));
+        let metrics = gather_all_metrics().context("gather_all_metrics")?;
+        assert_eq!(
+            2.0,
+            exported_value(&metrics, "otel_obs_arity_gauge", &[("session_id", "a")])?
+        );
+        assert_eq!(
+            2.0,
+            exported_value(&metrics, "otel_obs_arity_ctr", &[("session_id", "a")])?
+        );
+        assert_eq!(
+            1,
+            metrics
+                .lines()
+                .filter(|l| l.starts_with("otel_obs_arity_gauge"))
+                .count()
+        );
+        assert_eq!(
+            1,
+            metrics
+                .lines()
+                .filter(|l| l.starts_with("otel_obs_arity_ctr"))
+                .count()
+        );
+        Ok(())
+    }
+
+    /// More label values over time than the SDK's per-instrument limit of 2000, but few at once:
+    /// every one of them must get its own series, and none may land in the overflow bucket.
+    #[test]
+    fn observable_families_do_not_overflow_when_series_come_and_go() -> anyhow::Result<()> {
+        let gauge = ObservableMultiGauge::new("otel_obs_churn", "test", &["session_id"])?;
+        for i in 0..2100u32 {
+            let id = i.to_string();
+            gauge.set(&[&id], f64::from(i));
+            let metrics = gather_all_metrics().context("gather_all_metrics")?;
+            assert_eq!(
+                f64::from(i),
+                exported_value(&metrics, "otel_obs_churn", &[("session_id", &id)])?,
+                "series {i} must be exported under its own label"
+            );
+            gauge.remove(&[&id]);
+        }
+        let metrics = gather_all_metrics().context("gather_all_metrics")?;
+        assert!(
+            !metrics
+                .lines()
+                .any(|l| l.starts_with("otel_obs_churn") && l.contains("overflow")),
+            "no series may be folded into the overflow bucket"
+        );
+        Ok(())
+    }
 
     /// Parses the exported value of the sample with the given metric name and label set.
     fn exported_value(
