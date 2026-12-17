@@ -193,7 +193,8 @@ impl Probability {
     /// Fully healthy peer or full rate.
     pub const ONE: Self = Self(1.0);
 
-    /// Creates a probability from `value`, rejecting anything outside `[0.0, 1.0]`.
+    /// Creates a probability from any `value` that converts losslessly to `f64` (`f32`, `u8`, ...),
+    /// rejecting anything outside `[0.0, 1.0]`.
     ///
     /// Accepts `-0.0` because it compares equal to zero, and normalizes it to `0.0`. Rejects
     /// `NaN` and both infinities.
@@ -201,8 +202,9 @@ impl Probability {
     /// # Errors
     ///
     /// Returns [`ProbabilityError`] when `value` is `NaN`, infinite, or outside `[0.0, 1.0]`.
-    pub const fn new(value: f64) -> Result<Self, ProbabilityError> {
-        if value >= 0.0 && value <= 1.0 {
+    pub fn new<T: Into<f64>>(value: T) -> Result<Self, ProbabilityError> {
+        let value = value.into();
+        if (0.0..=1.0).contains(&value) {
             // Adding zero folds `-0.0` into `0.0` so the representation is unique.
             Ok(Self(value + 0.0))
         } else {
@@ -404,6 +406,15 @@ mod tests {
             Probability::new(-0.0).is_ok_and(|probability| probability.get().is_sign_positive()),
             "-0.0 must be normalized to positive zero"
         );
+    }
+
+    #[test]
+    fn probability_should_accept_any_type_convertible_to_f64() {
+        assert_eq!(Probability::new(0.5_f32).map(Probability::get), Ok(0.5));
+        assert_eq!(Probability::new(1_u8), Ok(Probability::ONE));
+        assert!(Probability::new(1.5_f32).is_err());
+        assert!(Probability::new(f32::NAN).is_err());
+        assert!(Probability::new(f32::NEG_INFINITY).is_err());
     }
 
     #[test]
