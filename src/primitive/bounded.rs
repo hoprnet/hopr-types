@@ -418,18 +418,21 @@ mod tests {
     }
 
     #[test]
-    fn probability_should_accept_any_type_convertible_to_f64() {
+    fn probability_should_accept_any_source_convertible_to_f64() {
         assert_eq!(Probability::new(0.5_f32).map(Probability::get), Ok(0.5));
         assert_eq!(Probability::new(1_u8), Ok(Probability::ONE));
-        assert!(Probability::new(1.5_f32).is_err());
-        assert!(Probability::new(f32::NAN).is_err());
-        assert!(Probability::new(f32::NEG_INFINITY).is_err());
-
+        assert_eq!(Probability::try_from(0_u16), Ok(Probability::ZERO));
         assert_eq!(
             Probability::try_from(0.5_f32).map(Probability::get),
             Ok(0.5)
         );
-        assert_eq!(Probability::try_from(0_u16), Ok(Probability::ZERO));
+    }
+
+    #[test]
+    fn probability_should_reject_out_of_range_sources_convertible_to_f64() {
+        assert!(Probability::new(1.5_f32).is_err());
+        assert!(Probability::new(f32::NAN).is_err());
+        assert!(Probability::new(f32::NEG_INFINITY).is_err());
         assert!(Probability::try_from(2_u32).is_err());
         assert!(Probability::try_from(-1_i8).is_err());
     }
@@ -482,20 +485,19 @@ mod tests {
     }
 
     #[test]
-    fn probability_should_order_totally() {
-        let ascending = [
-            Probability::ZERO,
-            Probability::new(0.25).unwrap(),
-            Probability::new(0.5).unwrap(),
-            Probability::new(0.75).unwrap(),
-            Probability::ONE,
-        ];
+    fn probability_should_order_totally() -> anyhow::Result<()> {
+        let ascending = [0.0, 0.25, 0.5, 0.75, 1.0].map(Probability::new);
+        let ascending = ascending
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .context("every value is a valid probability")?;
         assert!(ascending.windows(2).all(|pair| pair[0] < pair[1]));
 
-        let mut shuffled = ascending;
+        let mut shuffled = ascending.clone();
         shuffled.reverse();
         shuffled.sort();
         assert_eq!(shuffled, ascending);
+        Ok(())
     }
 
     #[test]
