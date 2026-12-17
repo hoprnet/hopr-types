@@ -265,13 +265,22 @@ impl Display for Probability {
     }
 }
 
-impl TryFrom<f64> for Probability {
-    type Error = ProbabilityError;
+// A blanket `impl<T: Into<f64>> TryFrom<T>` fails with E0119: it overlaps core's
+// `impl<T, U: Into<T>> TryFrom<U> for T`, since a downstream type may implement `Into<Probability>`.
+// Every std type that converts losslessly to `f64` is listed instead.
+macro_rules! probability_try_from {
+    ($($source:ty),+ $(,)?) => {$(
+        impl TryFrom<$source> for Probability {
+            type Error = ProbabilityError;
 
-    fn try_from(value: f64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
+            fn try_from(value: $source) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+    )+};
 }
+
+probability_try_from!(f64, f32, u8, u16, u32, i8, i16, i32);
 
 impl From<Probability> for f64 {
     fn from(value: Probability) -> Self {
@@ -415,6 +424,14 @@ mod tests {
         assert!(Probability::new(1.5_f32).is_err());
         assert!(Probability::new(f32::NAN).is_err());
         assert!(Probability::new(f32::NEG_INFINITY).is_err());
+
+        assert_eq!(
+            Probability::try_from(0.5_f32).map(Probability::get),
+            Ok(0.5)
+        );
+        assert_eq!(Probability::try_from(0_u16), Ok(Probability::ZERO));
+        assert!(Probability::try_from(2_u32).is_err());
+        assert!(Probability::try_from(-1_i8).is_err());
     }
 
     #[test]
