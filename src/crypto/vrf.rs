@@ -212,19 +212,49 @@ impl VrfParameters {
 /// Takes a private key, the corresponding Ethereum address and a payload
 /// and creates all parameters that are required by the smart contract
 /// to prove that a ticket is a win.
-#[cfg(feature = "rust-ecdsa")]
-#[allow(non_snake_case)]
 pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
     msg: T,
     chain_keypair: &ChainKeypair,
     dst: &[u8],
-) -> crate::crypto::errors::Result<VrfParameters> {
+) -> Result<VrfParameters> {
+    derive_vrf_parameters_if(msg, chain_keypair, dst, |_| true)?.ok_or(CalculationError)
+}
+
+/// Computes only the pseudo-random point `V = a·B` of the VRF, as an uncompressed SEC1 point.
+///
+/// This is all that is needed to decide whether a ticket is winning. The full proof
+/// ([`derive_vrf_parameters`]) is only needed for tickets that are going to be redeemed.
+/// To decide and then prove, use [`derive_vrf_parameters_if`], which computes `V` only once.
+pub fn derive_vrf_v<T: AsRef<[u8]>>(
+    msg: T,
+    chain_keypair: &ChainKeypair,
+    dst: &[u8],
+) -> Result<[u8; 65]> {
+    let mut v = [0u8; 65];
+    derive_vrf_parameters_if(msg, chain_keypair, dst, |computed| {
+        v = *computed;
+        false
+    })?;
+    Ok(v)
+}
+
+/// Computes the pseudo-random point `V = a·B` of the VRF, hands its uncompressed SEC1 encoding
+/// to `accept`, and completes the proof only if `accept` returns `true`.
+///
+/// Returns `Ok(None)` if `accept` returned `false`. In that case only one of the four curve
+/// multiplications of the full proof has been done. If the proof is completed, it is built on
+/// the very same `V` that `accept` has seen, so `V` and the point `B` are computed exactly once.
+#[cfg(feature = "rust-ecdsa")]
+#[allow(non_snake_case)]
+pub fn derive_vrf_parameters_if<T: AsRef<[u8]>>(
+    msg: T,
+    chain_keypair: &ChainKeypair,
+    dst: &[u8],
+    accept: impl FnOnce(&[u8; 65]) -> bool,
+) -> Result<Option<VrfParameters>> {
     let chain_addr = chain_keypair.public().to_address();
     let G = ProjectivePoint::<Secp256k1>::GENERATOR;
     let a: Scalar = chain_keypair.into();
-
-    // Redeemer's public key A = a·G
-    let A = (G * a).to_affine();
 
     let B = hash2curve::hash_from_bytes::<Secp256k1, ExpandMsgXmd<sha3::Keccak256>>(
         &[chain_addr.as_ref(), msg.as_ref()],
@@ -232,14 +262,23 @@ pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
     )
     .map_err(|_| CalculationError)?;
 
-    let V = B * a;
+    let V = (B * a).to_affine();
+    let V_encoded: [u8; 65] = V
+        .to_sec1_point(false)
+        .to_bytes()
+        .as_ref()
+        .try_into()
+        .map_err(|_| CalculationError)?;
+
+    if !accept(&V_encoded) {
+        return Ok(None);
+    }
+
+    // Redeemer's public key A = a·G
+    let A = (G * a).to_affine();
 
     let r = hash2curve::hash_to_scalar::<Secp256k1, ExpandMsgXmd<sha3::Keccak256>, typenum::U48>(
-        &[
-            &a.to_bytes(),
-            &V.to_affine().to_sec1_point(false).to_bytes().as_ref()[1..],
-            &random_bytes::<64>(),
-        ],
+        &[&a.to_bytes(), &V_encoded[1..], &random_bytes::<64>()],
         &[dst],
     )
     .map_err(|_| CalculationError)?;
@@ -253,7 +292,7 @@ pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
         &[
             chain_addr.as_ref(),
             &A.to_sec1_point(false).to_bytes().as_ref()[1..],
-            &V.to_affine().to_sec1_point(false).to_bytes().as_ref()[1..],
+            &V_encoded[1..],
             &R_g.to_affine().to_sec1_point(false).to_bytes().as_ref()[1..],
             &R_v.to_affine().to_sec1_point(false).to_bytes().as_ref()[1..],
             msg.as_ref(),
@@ -263,24 +302,23 @@ pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
     .map_err(|_| CalculationError)?;
     let s = r + h * a;
 
-    Ok(VrfParameters {
-        V: V.to_affine(),
-        h,
-        s,
-        A,
-    })
+    Ok(Some(VrfParameters { V, h, s, A }))
 }
 
-/// Takes a private key, the corresponding Ethereum address and a payload
-/// and creates all parameters that are required by the smart contract
-/// to prove that a ticket is a win.
+/// Computes the pseudo-random point `V = a·B` of the VRF, hands its uncompressed SEC1 encoding
+/// to `accept`, and completes the proof only if `accept` returns `true`.
+///
+/// Returns `Ok(None)` if `accept` returned `false`. In that case only one of the four curve
+/// multiplications of the full proof has been done. If the proof is completed, it is built on
+/// the very same `V` that `accept` has seen, so `V` and the point `B` are computed exactly once.
 #[cfg(not(feature = "rust-ecdsa"))]
 #[allow(non_snake_case)]
-pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
+pub fn derive_vrf_parameters_if<T: AsRef<[u8]>>(
     msg: T,
     chain_keypair: &ChainKeypair,
     dst: &[u8],
-) -> Result<VrfParameters> {
+    accept: impl FnOnce(&[u8; 65]) -> bool,
+) -> Result<Option<VrfParameters>> {
     let chain_addr = chain_keypair.public().to_address();
     let B = hash2curve::hash_from_bytes::<Secp256k1, ExpandMsgXmd<sha3::Keccak256>>(
         &[chain_addr.as_ref(), msg.as_ref()],
@@ -292,8 +330,6 @@ pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
     let a = secp256k1::Scalar::from_be_bytes(chain_keypair.secret().clone().into())
         .map_err(|_| crate::crypto::errors::CryptoError::InvalidSecretScalar)?;
 
-    let a_be_bytes = a.to_be_bytes();
-
     let B_pk = secp256k1::PublicKey::from_byte_array_uncompressed(
         B.to_sec1_point(false)
             .to_bytes()
@@ -303,19 +339,24 @@ pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
     )
     .map_err(|_| crate::crypto::errors::CryptoError::InvalidPublicKey)?;
 
+    let V_encoded = B_pk
+        .mul_tweak(&a)
+        .map_err(|_| CalculationError)?
+        .serialize_uncompressed();
+
+    if !accept(&V_encoded) {
+        return Ok(None);
+    }
+
+    let a_be_bytes = a.to_be_bytes();
+
     // Compute A = a·G (the redeemer's secp256k1 public key)
     let A = secp256k1::PublicKey::from_secret_key(
         &secp256k1::SecretKey::from_secret_bytes(a_be_bytes).map_err(|_| CalculationError)?,
     );
 
-    let V = B_pk.mul_tweak(&a).map_err(|_| CalculationError)?;
-
     let r = hash2curve::hash_to_scalar::<Secp256k1, ExpandMsgXmd<sha3::Keccak256>, typenum::U48>(
-        &[
-            &a_be_bytes,
-            &V.serialize_uncompressed()[1..],
-            &random_bytes::<64>(),
-        ],
+        &[&a_be_bytes, &V_encoded[1..], &random_bytes::<64>()],
         &[dst],
     )
     .map_err(|_| CalculationError)?;
@@ -336,7 +377,7 @@ pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
         &[
             chain_addr.as_ref(),
             &A.serialize_uncompressed()[1..],
-            &V.serialize_uncompressed()[1..],
+            &V_encoded[1..],
             &R_g.serialize_uncompressed()[1..],
             &R_v.serialize_uncompressed()[1..],
             msg.as_ref(),
@@ -346,10 +387,10 @@ pub fn derive_vrf_parameters<T: AsRef<[u8]>>(
     .map_err(|_| CalculationError)?;
     let s = r + h * Scalar::from(chain_keypair);
 
-    let V = affine_point_from_bytes(&V.serialize_uncompressed()).map_err(|_| CalculationError)?;
+    let V = affine_point_from_bytes(&V_encoded).map_err(|_| CalculationError)?;
     let A = affine_point_from_bytes(&A.serialize_uncompressed()).map_err(|_| CalculationError)?;
 
-    Ok(VrfParameters { V, h, s, A })
+    Ok(Some(VrfParameters { V, h, s, A }))
 }
 
 #[cfg(test)]
@@ -365,6 +406,41 @@ mod tests {
         static ref ALICE_ADDR: Address = ALICE.public().to_address();
 
         static ref TEST_MSG: [u8; 32] = hex!("8248a966b9215e154c8f673cb154da030916be3fb31af3b1220419a1c98eeaed");
+    }
+
+    #[test]
+    fn vrf_v_only_matches_full_derivation() -> anyhow::Result<()> {
+        let full = derive_vrf_parameters(*TEST_MSG, &ALICE, Hash::default().as_ref())?;
+        let v = derive_vrf_v(*TEST_MSG, &ALICE, Hash::default().as_ref())?;
+        assert_eq!(full.get_v_encoded_point().as_bytes(), &v[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn vrf_conditional_derivation_proves_the_v_it_showed() -> anyhow::Result<()> {
+        let dst = Hash::default();
+        let v_only = derive_vrf_v(*TEST_MSG, &ALICE, dst.as_ref())?;
+
+        // Rejected: no proof, and the callback has seen the same V as the V-only derivation
+        let mut seen = [0u8; 65];
+        let rejected = derive_vrf_parameters_if(*TEST_MSG, &ALICE, dst.as_ref(), |v| {
+            seen = *v;
+            false
+        })?;
+        assert!(rejected.is_none());
+        assert_eq!(seen, v_only);
+
+        // Accepted: the proof carries exactly the V the callback has seen, and it verifies
+        let mut seen = [0u8; 65];
+        let proof = derive_vrf_parameters_if(*TEST_MSG, &ALICE, dst.as_ref(), |v| {
+            seen = *v;
+            true
+        })?
+        .ok_or_else(|| anyhow::anyhow!("accepted derivation must return a proof"))?;
+        assert_eq!(proof.get_v_encoded_point().as_bytes(), &seen[..]);
+        assert_eq!(seen, v_only);
+        proof.verify(&ALICE_ADDR, &TEST_MSG, dst.as_ref())?;
+        Ok(())
     }
 
     #[test]

@@ -279,12 +279,29 @@ pub(crate) fn check_ticket_win(
     response: &Response,
     vrf_params: &VrfParameters,
 ) -> bool {
+    let v = vrf_params.get_v_encoded_point();
+    let Ok(v) = <&[u8; 65]>::try_from(v.as_bytes()) else {
+        // V is always encoded uncompressed, anything else cannot be a win
+        return false;
+    };
+    check_ticket_win_v(ticket_hash, ticket_signature, win_prob, response, v)
+}
+
+/// Same as [`check_ticket_win`], but takes only the uncompressed SEC1 encoding of the VRF point `V`,
+/// as returned by [`derive_vrf_v`].
+pub(crate) fn check_ticket_win_v(
+    ticket_hash: &Hash,
+    ticket_signature: &Signature,
+    win_prob: &WinningProbability,
+    response: &Response,
+    v_uncompressed: &[u8; 65],
+) -> bool {
     // Computed winning probability
     let mut computed_ticket_luck = [0u8; 8];
     computed_ticket_luck[1..].copy_from_slice(
         &Hash::create(&[
             ticket_hash.as_ref(),
-            &vrf_params.get_v_encoded_point().as_bytes()[1..], // skip prefix
+            &v_uncompressed[1..], // skip prefix
             response.as_ref(),
             ticket_signature.as_ref(),
         ])
@@ -849,10 +866,9 @@ impl VerifiedTicket {
         chain_keypair: &ChainKeypair,
         domain_separator: &Hash,
     ) -> bool {
-        if let Ok(vrf_params) =
-            derive_vrf_parameters(self.hash, chain_keypair, domain_separator.as_ref())
-        {
-            check_ticket_win(
+        // Only the VRF point V is needed to decide the win, not the full proof
+        if let Ok(v) = derive_vrf_v(self.hash, chain_keypair, domain_separator.as_ref()) {
+            check_ticket_win_v(
                 &self.hash,
                 self.ticket
                     .signature
@@ -860,7 +876,7 @@ impl VerifiedTicket {
                     .expect("verified ticket have always a signature"),
                 &self.ticket.win_prob(),
                 response,
-                &vrf_params,
+                &v,
             )
         } else {
             error!("cannot derive vrf parameters for {self}");
@@ -1070,21 +1086,24 @@ impl AcknowledgedTicket {
             return Err(errors::CoreTypesError::LoopbackTicket);
         }
 
-        let vrf_params = derive_vrf_parameters(
+        // Deciding whether the ticket wins needs only the VRF point V. The rest of the proof
+        // (three more curve multiplications) is computed for winning tickets only, on the
+        // same V, so V is computed exactly once per ticket.
+        let vrf_params = derive_vrf_parameters_if(
             self.ticket.verified_hash(),
             chain_keypair,
             domain_separator.as_ref(),
-        )?;
-
-        if !check_ticket_win(
-            self.ticket.verified_hash(),
-            self.ticket.verified_signature(),
-            &self.ticket.win_prob(),
-            &self.response,
-            &vrf_params,
-        ) {
-            return Err(CoreTypesError::TicketNotWinning);
-        }
+            |v| {
+                check_ticket_win_v(
+                    self.ticket.verified_hash(),
+                    self.ticket.verified_signature(),
+                    &self.ticket.win_prob(),
+                    &self.response,
+                    v,
+                )
+            },
+        )?
+        .ok_or(CoreTypesError::TicketNotWinning)?;
 
         Ok(RedeemableTicket {
             ticket: self.ticket,
@@ -1560,6 +1579,65 @@ pub mod tests {
         .acknowledge(&hk2)?;
 
         assert!(ack.is_winning(&BOB, &dst), "ticket must be winning");
+        Ok(())
+    }
+
+    #[test]
+    fn test_into_redeemable_must_agree_with_win_check_on_full_vrf_proof() -> anyhow::Result<()> {
+        let response = Response::try_from(
+            hex!("876a41ee5fb2d27ac14d8e8d552692149627c2f52330ba066f9e549aef762f73").as_ref(),
+        )?;
+        let dst = Hash::default();
+
+        let (mut wins, mut losses) = (0, 0);
+        for index in 0..64u64 {
+            let ack = TicketBuilder::default()
+                .counterparty(&*BOB)
+                .balance(1.into())
+                .index(index)
+                .win_prob(0.5.try_into()?)
+                .channel_epoch(1)
+                .challenge(response.to_challenge()?)
+                .build_signed(&ALICE, &dst)?
+                .into_acknowledged(response);
+
+            // Reference decision, made on the full VRF proof
+            let full_proof = derive_vrf_parameters(ack.ticket.verified_hash(), &BOB, dst.as_ref())?;
+            let expected_win = check_ticket_win(
+                ack.ticket.verified_hash(),
+                ack.ticket.verified_signature(),
+                &ack.ticket.win_prob(),
+                &ack.response,
+                &full_proof,
+            );
+
+            assert_eq!(expected_win, ack.is_winning(&BOB, &dst), "ticket {index}");
+
+            match ack.into_redeemable(&BOB, &dst) {
+                Ok(redeemable) => {
+                    assert!(expected_win, "ticket {index} must not be redeemable");
+                    assert!(
+                        check_ticket_win(
+                            redeemable.ticket.verified_hash(),
+                            redeemable.ticket.verified_signature(),
+                            &redeemable.ticket.win_prob(),
+                            &redeemable.response,
+                            &redeemable.vrf_params,
+                        ),
+                        "proof of ticket {index} must win"
+                    );
+                    wins += 1;
+                }
+                Err(CoreTypesError::TicketNotWinning) => {
+                    assert!(!expected_win, "ticket {index} must be redeemable");
+                    losses += 1;
+                }
+                Err(e) => anyhow::bail!("unexpected error for ticket {index}: {e}"),
+            }
+        }
+
+        assert!(wins > 0, "at least one ticket must win");
+        assert!(losses > 0, "at least one ticket must lose");
         Ok(())
     }
 

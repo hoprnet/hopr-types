@@ -2,7 +2,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use hopr_types::crypto::{
     keypairs::ChainKeypair,
     prelude::{Hash, Keypair},
-    vrf::derive_vrf_parameters,
+    vrf::{derive_vrf_parameters, derive_vrf_parameters_if, derive_vrf_v},
 };
 
 // Avoid musl's default allocator due to degraded performance
@@ -32,6 +32,36 @@ pub fn vrf_bench(c: &mut Criterion) {
         let dst = Hash::create(&[b"dst"]);
         b.iter(|| {
             derive_vrf_parameters(hash, &ck, dst.as_ref()).unwrap();
+        })
+    });
+
+    group.bench_function("vrf_v_only_bench", |b| {
+        let ck = ChainKeypair::random();
+        let hash = Hash::create(&[b"test"]);
+        let dst = Hash::create(&[b"dst"]);
+        b.iter(|| {
+            derive_vrf_v(hash, &ck, dst.as_ref()).unwrap();
+        })
+    });
+
+    // A winning ticket, decided and proven in two separate derivations (V computed twice)
+    group.bench_function("vrf_win_two_derivations_bench", |b| {
+        let ck = ChainKeypair::random();
+        let hash = Hash::create(&[b"test"]);
+        let dst = Hash::create(&[b"dst"]);
+        b.iter(|| {
+            derive_vrf_v(hash, &ck, dst.as_ref()).unwrap();
+            derive_vrf_parameters(hash, &ck, dst.as_ref()).unwrap();
+        })
+    });
+
+    // A winning ticket, decided and proven in one derivation (V computed once)
+    group.bench_function("vrf_win_single_derivation_bench", |b| {
+        let ck = ChainKeypair::random();
+        let hash = Hash::create(&[b"test"]);
+        let dst = Hash::create(&[b"dst"]);
+        b.iter(|| {
+            derive_vrf_parameters_if(hash, &ck, dst.as_ref(), |_| true).unwrap();
         })
     });
 }
