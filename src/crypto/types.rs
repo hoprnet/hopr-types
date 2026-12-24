@@ -167,7 +167,7 @@ impl HalfKey {
     /// Returns an error if the instance is a zero scalar.
     pub fn to_challenge(&self) -> Result<HalfKeyChallenge> {
         // This may return an error if the instance was deserialized (e.g., via serde) from a zero scalar
-        let pk = PublicKey::from_privkey(&self.0)?;
+        let pk = PublicKey::from_privkey_no_rerandomize(&self.0)?;
         let compressed: &[u8] = pk.as_ref();
         Ok(compressed.try_into()?)
     }
@@ -449,6 +449,105 @@ pub struct OffchainPublicKey(
 pub struct ExpandedOffchainPublicKey {
     pub(crate) compact: OffchainPublicKey,
     pub(crate) edwards: EdwardsPoint,
+    /// Shared by all clones, so that a key handed out of a cache keeps one table.
+    multiples: std::sync::Arc<LazyMultiples>,
+}
+
+/// Fixed-base table of an [`ExpandedOffchainPublicKey`], built once the key has been multiplied
+/// [`LazyMultiples::USES_BEFORE_TABLE`] times.
+///
+/// The table holds multiples of a *public* point; nothing secret is stored in it.
+#[derive(Default)]
+struct LazyMultiples {
+    uses: std::sync::atomic::AtomicU32,
+    /// `Some(None)` once it was decided that this key gets no table (the table budget was spent).
+    table: std::sync::OnceLock<Option<Box<curve25519_dalek::edwards::EdwardsBasepointTable>>>,
+}
+
+/// Number of tables currently alive, over all keys.
+static LIVE_MULTIPLES_TABLES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+impl LazyMultiples {
+    /// Upper bound on the tables alive at once. A table is about 30 kB, so this bounds them to
+    /// about 8 MB however many keys a node multiplies.
+    const MAX_TABLES: usize = 256;
+    /// Multiplications of one key after which its table is built. Building a table costs about as
+    /// much as 25 of the multiplications it replaces and each use then saves more than half of
+    /// one (measured on a Xeon 8280: 1 ms to build, 41 µs against 18 µs per multiplication with
+    /// its compression), so a table pays for itself after about 45 uses; a key used fewer times
+    /// than this is not given one.
+    const USES_BEFORE_TABLE: u32 = 128;
+
+    fn table(
+        &self,
+        point: &EdwardsPoint,
+    ) -> Option<&curve25519_dalek::edwards::EdwardsBasepointTable> {
+        use std::sync::atomic::Ordering;
+
+        if let Some(table) = self.table.get() {
+            return table.as_deref();
+        }
+        if self.uses.fetch_add(1, Ordering::Relaxed) < Self::USES_BEFORE_TABLE {
+            return None;
+        }
+        self.table
+            .get_or_init(|| {
+                use curve25519_dalek::traits::BasepointTable;
+
+                // Take one table out of the budget, unless it is spent.
+                let mut live = LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed);
+                let reserved = loop {
+                    if live >= Self::MAX_TABLES {
+                        break false;
+                    }
+                    match LIVE_MULTIPLES_TABLES.compare_exchange_weak(
+                        live,
+                        live + 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break true,
+                        Err(now) => live = now,
+                    }
+                };
+
+                reserved.then(|| {
+                    Box::new(curve25519_dalek::edwards::EdwardsBasepointTable::create(
+                        point,
+                    ))
+                })
+            })
+            .as_deref()
+    }
+}
+
+impl Drop for LazyMultiples {
+    fn drop(&mut self) {
+        if let Some(Some(_)) = self.table.get() {
+            LIVE_MULTIPLES_TABLES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl ExpandedOffchainPublicKey {
+    /// Multiplies this public key (as an Edwards point) by `scalar`, in constant time with respect
+    /// to `scalar`.
+    ///
+    /// Returns the same point as `EdwardsPoint::from(self) * scalar`. Once this key (or any clone of
+    /// it) has been multiplied often enough, a table of its multiples is built and the
+    /// multiplication becomes a fixed-base one, which is two to three times cheaper. This is meant
+    /// for a sender deriving Sphinx shared secrets with the same relays for packet after packet.
+    ///
+    /// The table is built on the first multiplication after 128. At most 256 tables are alive at
+    /// once; a key that gets there while that budget is spent keeps the plain multiplication for
+    /// its lifetime.
+    pub fn mul_scalar(&self, scalar: &curve25519_dalek::scalar::Scalar) -> EdwardsPoint {
+        match self.multiples.table(&self.edwards) {
+            Some(table) => table * scalar,
+            None => self.edwards * scalar,
+        }
+    }
 }
 
 impl std::fmt::Debug for OffchainPublicKey {
@@ -507,6 +606,7 @@ impl TryFrom<&OffchainPublicKey> for ExpandedOffchainPublicKey {
         Ok(Self {
             compact: *value,
             edwards,
+            multiples: Default::default(),
         })
     }
 }
@@ -1114,6 +1214,78 @@ impl PublicKey {
         }
     }
 
+    /// Computes the public key from the given `private_key` like [`PublicKey::from_privkey`], but
+    /// without re-randomizing the `secp256k1` context after the call.
+    ///
+    /// [`secp256k1::PublicKey::from_secret_key`] re-blinds the thread's context after every call,
+    /// seeded with the secret key it was given, which costs more than the key derivation itself.
+    /// This variant blinds the thread's context once, with fresh random bytes on the first call
+    /// in that thread, and leaves it as it is afterwards. The multiplication is the same
+    /// constant-time one, under a blinding that is random per thread instead of new per call.
+    ///
+    /// Meant for secrets that are used for one multiplication only, such as the per-packet
+    /// proof-of-relay secrets ([`HalfKey`], [`Response`]). Do not use it for long-term keys.
+    ///
+    /// With the `rust-ecdsa` feature this is the same as [`PublicKey::from_privkey`].
+    pub fn from_privkey_no_rerandomize(private_key: &[u8]) -> Result<PublicKey> {
+        #[cfg(feature = "rust-ecdsa")]
+        {
+            Self::from_privkey(private_key)
+        }
+
+        #[cfg(not(feature = "rust-ecdsa"))]
+        {
+            use secp256k1::ffi::CPtr;
+
+            let sk = secp256k1::SecretKey::from_secret_bytes(
+                private_key
+                    .try_into()
+                    .map_err(|_| GeneralError::ParseError("private_key.len".into()))?,
+            )
+            .map_err(|_| GeneralError::ParseError("private_key".into()))?;
+
+            thread_local! {
+                static CONTEXT_BLINDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            // The context is per thread and starts out with libsecp256k1's fixed default blinding
+            // (this crate does not enable secp256k1's `rand` feature), so blind it once per thread.
+            if !CONTEXT_BLINDED.replace(true) {
+                secp256k1::rerandomize_global_context(&crate::crypto_random::random_bytes::<32>());
+            }
+
+            // SAFETY: `ctx` is the thread's context, valid for the duration of the closure, during
+            // which nothing else can borrow it mutably; `raw` is a plain byte buffer that
+            // `secp256k1_ec_pubkey_create` fills, and it is only read when the call reported
+            // success; `sk` is a valid secret key by construction of `SecretKey`.
+            #[allow(unsafe_code)]
+            let (res, raw) = unsafe {
+                let mut raw = secp256k1::ffi::PublicKey::new();
+                let res = secp256k1::with_raw_global_context(
+                    |ctx| {
+                        secp256k1::ffi::secp256k1_ec_pubkey_create(
+                            ctx.as_ptr(),
+                            &mut raw,
+                            sk.as_c_ptr(),
+                        )
+                    },
+                    None,
+                );
+                (res, raw)
+            };
+            if res != 1 {
+                return Err(CryptoError::InvalidPublicKey);
+            }
+            let pk = secp256k1::PublicKey::from(raw);
+            affine_point_from_bytes(&pk.serialize_uncompressed())
+                .and_then(|p| {
+                    NonIdentity::new(p)
+                        .into_option()
+                        .ok_or(CryptoError::InvalidPublicKey)
+                })
+                .map(Self::from)
+        }
+    }
+
     /// Converts the public key to an Ethereum address
     pub fn to_address(&self) -> Address {
         self.2
@@ -1288,7 +1460,7 @@ impl Response {
     /// Error is returned when this `Response` contains an invalid value.
     pub fn to_challenge(&self) -> Result<Challenge> {
         // This may return an error if the instance was deserialized (e.g., via serde) from a zero scalar
-        PublicKey::from_privkey(&self.0).map(|pk| Challenge(pk.into()))
+        PublicKey::from_privkey_no_rerandomize(&self.0).map(|pk| Challenge(pk.into()))
     }
 
     /// Derives the response from two half-keys.
@@ -1550,7 +1722,8 @@ mod tests {
     fn offchain_public_key_has_expected_memory_footprint() {
         assert_eq!(32, OffchainPublicKey::SIZE, "serialized size");
         assert_eq!(32, size_of::<OffchainPublicKey>(), "in-memory size");
-        assert_eq!(192, size_of::<ExpandedOffchainPublicKey>(), "expanded size");
+        // The compact key, the Edwards point, and the pointer to the shared table of multiples.
+        assert_eq!(200, size_of::<ExpandedOffchainPublicKey>(), "expanded size");
     }
 
     #[test]
@@ -1614,6 +1787,110 @@ mod tests {
             (b"msg".as_slice(), signature),
             not_on_curve
         )]));
+
+        Ok(())
+    }
+
+    /// The table an expanded key builds after repeated use must not change a single product, also
+    /// for keys that are not in the prime-order subgroup and for the edge scalars. The same test
+    /// covers the table budget, because it is the only one that builds tables and the budget is
+    /// global.
+    #[test]
+    fn expanded_offchain_public_key_mul_scalar_matches_the_plain_multiplication()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        use curve25519_dalek::{constants::EIGHT_TORSION, scalar::Scalar};
+
+        use super::{LIVE_MULTIPLES_TABLES, LazyMultiples};
+
+        let random_scalar =
+            || Scalar::from_bytes_mod_order(crate::crypto_random::random_bytes::<32>());
+        let edge = [Scalar::ZERO, Scalar::ONE, -Scalar::ONE];
+        let uses = LazyMultiples::USES_BEFORE_TABLE as usize;
+
+        let base = ExpandedOffchainPublicKey::try_from(OffchainKeypair::random().public())?;
+        let live_before = LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed);
+
+        for (n, torsion) in EIGHT_TORSION.into_iter().enumerate() {
+            let compact = OffchainPublicKey::try_from(
+                (base.edwards + torsion).compress().as_bytes().as_slice(),
+            )?;
+            let key = ExpandedOffchainPublicKey::try_from(&compact)?;
+            let clone = key.clone();
+
+            assert!(
+                key.multiples.table.get().is_none(),
+                "no table before the key is used"
+            );
+
+            for i in 0..(uses + 8) {
+                let scalar = edge.get(i).copied().unwrap_or_else(random_scalar);
+                // Clones share the use count and the table.
+                let used = if i % 2 == 0 { &key } else { &clone };
+                let product = used.mul_scalar(&scalar);
+                // Compare the first uses, and all of them around and after the switch to the table.
+                if i < 8 || i + 4 >= uses {
+                    assert_eq!(
+                        product.compress(),
+                        (key.edwards * scalar).compress(),
+                        "multiplication {i} differs"
+                    );
+                }
+            }
+
+            assert!(
+                matches!(clone.multiples.table.get(), Some(Some(_))),
+                "the table must be in use after enough multiplications"
+            );
+            assert_eq!(
+                live_before + 1,
+                LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed),
+                "key {n}: one table is alive while the key is"
+            );
+            // Edge scalars again, now certainly through the table.
+            for scalar in edge {
+                assert_eq!(
+                    key.mul_scalar(&scalar).compress(),
+                    (key.edwards * scalar).compress()
+                );
+            }
+
+            drop(key);
+            assert_eq!(
+                live_before + 1,
+                LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed),
+                "a clone keeps the table alive"
+            );
+            drop(clone);
+            assert_eq!(
+                live_before,
+                LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed),
+                "the table's place in the budget is returned with the last clone"
+            );
+        }
+
+        // With the budget spent, a key gets no table and still multiplies correctly.
+        LIVE_MULTIPLES_TABLES.fetch_add(LazyMultiples::MAX_TABLES, Ordering::Relaxed);
+        let key = ExpandedOffchainPublicKey::try_from(OffchainKeypair::random().public())?;
+        for _ in 0..(uses + 4) {
+            let scalar = random_scalar();
+            assert_eq!(
+                key.mul_scalar(&scalar).compress(),
+                (key.edwards * scalar).compress()
+            );
+        }
+        assert!(
+            matches!(key.multiples.table.get(), Some(None)),
+            "no table once the budget is spent"
+        );
+        drop(key);
+        assert_eq!(
+            live_before + LazyMultiples::MAX_TABLES,
+            LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed),
+            "a key without a table returns nothing to the budget"
+        );
+        LIVE_MULTIPLES_TABLES.fetch_sub(LazyMultiples::MAX_TABLES, Ordering::Relaxed);
 
         Ok(())
     }
@@ -1689,6 +1966,36 @@ mod tests {
     #[test]
     fn test_public_key_should_not_accept_identity() -> anyhow::Result<()> {
         PublicKey::try_from(AffinePoint::IDENTITY).expect_err("must fail for identity point");
+        Ok(())
+    }
+
+    #[test]
+    fn public_key_from_privkey_no_rerandomize_should_equal_from_privkey() -> anyhow::Result<()> {
+        assert_eq!(
+            PublicKey::from_privkey(&PRIVATE_KEY)?,
+            PublicKey::from_privkey_no_rerandomize(&PRIVATE_KEY)?
+        );
+        for _ in 0..100 {
+            let secret = crate::crypto_random::random_bytes::<32>();
+            assert_eq!(
+                PublicKey::from_privkey(&secret).ok(),
+                PublicKey::from_privkey_no_rerandomize(&secret).ok()
+            );
+        }
+
+        assert!(
+            PublicKey::from_privkey_no_rerandomize(&[0u8; 32]).is_err(),
+            "zero scalar"
+        );
+        assert!(
+            PublicKey::from_privkey_no_rerandomize(&[0xffu8; 32]).is_err(),
+            "scalar above the order"
+        );
+        assert!(
+            PublicKey::from_privkey_no_rerandomize(&[1u8; 31]).is_err(),
+            "wrong length"
+        );
+
         Ok(())
     }
 
