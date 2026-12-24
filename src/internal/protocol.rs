@@ -170,6 +170,23 @@ impl VerifiedAcknowledgement {
         }
     }
 
+    /// Creates verified acknowledgements for all the given [`HalfKey`]s, signed with the given
+    /// [`OffchainKeypair`].
+    ///
+    /// Equal, element by element, to calling [`VerifiedAcknowledgement::new`] on each half-key;
+    /// the signatures are made with [`OffchainSignature::sign_messages`], which shares one field
+    /// inversion across the batch.
+    pub fn new_batch(ack_key_shares: &[HalfKey], node_keypair: &OffchainKeypair) -> Vec<Self> {
+        OffchainSignature::sign_messages(ack_key_shares, node_keypair)
+            .into_iter()
+            .zip(ack_key_shares)
+            .map(|(signature, ack_key_share)| Self {
+                ack_key_share: *ack_key_share,
+                signature,
+            })
+            .collect()
+    }
+
     /// Generates random but still a valid acknowledgement.
     pub fn random(offchain_keypair: &OffchainKeypair) -> Self {
         Self::new(HalfKey::random(), offchain_keypair)
@@ -208,6 +225,21 @@ mod tests {
     use std::ops::Not;
 
     use super::*;
+
+    #[test]
+    fn batch_of_acknowledgements_should_equal_individually_created_ones() -> anyhow::Result<()> {
+        let kp = OffchainKeypair::random();
+        for count in [0usize, 1, 2, 33] {
+            let half_keys = (0..count).map(|_| HalfKey::random()).collect::<Vec<_>>();
+            let batch = VerifiedAcknowledgement::new_batch(&half_keys, &kp);
+            assert_eq!(count, batch.len());
+            for (half_key, ack) in half_keys.iter().zip(batch) {
+                assert_eq!(VerifiedAcknowledgement::new(*half_key, &kp), ack);
+                assert_eq!(ack, ack.leak().verify(kp.public())?);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn acknowledgement_should_verify() -> anyhow::Result<()> {

@@ -263,18 +263,89 @@ pub struct OffchainSignature(
 impl OffchainSignature {
     /// Sign the given message using the [`OffchainKeypair`].
     pub fn sign_message(msg: &[u8], signing_keypair: &OffchainKeypair) -> Self {
-        // Expand the SK from the given keypair
-        let expanded_sk = ed25519_dalek::hazmat::ExpandedSecretKey::from(
-            &ed25519_dalek::SecretKey::try_from(signing_keypair.secret().as_ref())
-                .expect("cannot fail: OffchainKeypair always contains a valid secret key"),
-        );
+        // The expanded secret key (`SHA-512(secret)`) and the verifying key were derived once,
+        // when the keypair was created; neither depends on the message.
+        let material = signing_keypair.signing_material();
+        let expanded: &[u8; 64] = material
+            .expanded
+            .as_ref()
+            .try_into()
+            .expect("cannot fail: the expanded secret key is always 64 bytes");
+        let expanded_sk = ed25519_dalek::hazmat::ExpandedSecretKey::from_bytes(expanded);
 
-        // Get the verifying key from the SAME keypair, avoiding Double Public Key Signing Function Oracle Attack on
-        // Ed25519 See https://github.com/MystenLabs/ed25519-unsafe-libs for details
-        let verifying =
-            ed25519_dalek::VerifyingKey::from(signing_keypair.public_expanded().edwards);
+        // The verifying key comes from the SAME keypair, avoiding Double Public Key Signing Function Oracle Attack
+        // on Ed25519 See https://github.com/MystenLabs/ed25519-unsafe-libs for details
+        ed25519_dalek::hazmat::raw_sign::<Sha512>(&expanded_sk, msg, &material.verifying).into()
+    }
 
-        ed25519_dalek::hazmat::raw_sign::<Sha512>(&expanded_sk, msg, &verifying).into()
+    /// Signs every message of `msgs` using the [`OffchainKeypair`].
+    ///
+    /// Returns exactly the signatures [`sign_message`](Self::sign_message) gives for each message
+    /// (Ed25519 is deterministic), in the same order. The only difference is how the commitments
+    /// `R = r * B` are serialized: one shared field inversion for the whole batch
+    /// (`EdwardsPoint::compress_batch_alloc`) instead of one inversion per signature.
+    pub fn sign_messages<M: AsRef<[u8]>>(
+        msgs: &[M],
+        signing_keypair: &OffchainKeypair,
+    ) -> Vec<Self> {
+        use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
+        use sha2::Digest;
+
+        if msgs.len() < 2 {
+            return msgs
+                .iter()
+                .map(|msg| Self::sign_message(msg.as_ref(), signing_keypair))
+                .collect();
+        }
+
+        let material = signing_keypair.signing_material();
+        let expanded: &[u8; 64] = material
+            .expanded
+            .as_ref()
+            .try_into()
+            .expect("cannot fail: the expanded secret key is always 64 bytes");
+        // Clamps and reduces the scalar exactly as a single signature does; zeroized on drop.
+        let expanded_sk = ed25519_dalek::hazmat::ExpandedSecretKey::from_bytes(expanded);
+
+        // r = H(prefix || msg), R = r * B (constant-time fixed-base multiplication, as in `raw_sign`)
+        let mut nonces = Vec::with_capacity(msgs.len());
+        let mut commitments = Vec::with_capacity(msgs.len());
+        for msg in msgs {
+            let r = Scalar::from_hash(
+                Sha512::new()
+                    .chain_update(expanded_sk.hash_prefix)
+                    .chain_update(msg.as_ref()),
+            );
+            commitments.push(EdwardsPoint::mul_base(&r));
+            nonces.push(r);
+        }
+
+        // s = H(R || A || msg) * a + r
+        let signatures = EdwardsPoint::compress_batch_alloc(&commitments)
+            .into_iter()
+            .zip(msgs)
+            .zip(&nonces)
+            .map(|((compressed_r, msg), r)| {
+                let k = Scalar::from_hash(
+                    Sha512::new()
+                        .chain_update(compressed_r.as_bytes())
+                        .chain_update(material.verifying.as_bytes())
+                        .chain_update(msg.as_ref()),
+                );
+                let s = (k * expanded_sk.scalar) + r;
+
+                let mut signature = [0u8; Self::SIZE];
+                signature[..32].copy_from_slice(compressed_r.as_bytes());
+                signature[32..].copy_from_slice(s.as_bytes());
+                Self(signature)
+            })
+            .collect();
+
+        // The nonces are as secret as the key: one of them and its signature reveal the scalar.
+        nonces.iter_mut().for_each(zeroize::Zeroize::zeroize);
+        commitments.iter_mut().for_each(zeroize::Zeroize::zeroize);
+
+        signatures
     }
 
     /// Verify this signature of the given message and [OffchainPublicKey].
@@ -394,6 +465,36 @@ mod tests {
 
     const PRIVATE_KEY: [u8; 32] =
         hex!("e17fe86ce6e99f4806715b0c9412f8dad89334bf07f72d5834207a9d8f19d7f8");
+
+    #[test]
+    fn offchain_signatures_must_equal_the_reference_implementation() -> anyhow::Result<()> {
+        for _ in 0..3 {
+            let kp = OffchainKeypair::random();
+            let reference = ed25519_dalek::SigningKey::from_bytes(kp.secret().as_ref().try_into()?);
+            assert_eq!(reference.verifying_key().as_bytes(), kp.public().as_ref());
+
+            for count in [0usize, 1, 2, 33] {
+                // Messages of different lengths, including the empty one
+                let msgs = (0..count)
+                    .map(|i| crate::crypto_random::random_bytes::<128>()[..(i * 7) % 129].to_vec())
+                    .collect::<Vec<_>>();
+
+                let batch = OffchainSignature::sign_messages(&msgs, &kp);
+                assert_eq!(count, batch.len());
+
+                for (msg, signature) in msgs.iter().zip(batch) {
+                    let expected = reference.sign(msg).to_bytes();
+                    assert_eq!(expected.as_slice(), signature.as_ref());
+                    assert_eq!(
+                        expected.as_slice(),
+                        OffchainSignature::sign_message(msg, &kp).as_ref()
+                    );
+                    assert!(signature.verify_message(msg, kp.public()));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn chain_signature_serialize() -> anyhow::Result<()> {

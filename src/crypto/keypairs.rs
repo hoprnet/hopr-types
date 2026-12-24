@@ -53,7 +53,46 @@ pub trait Keypair: ConstantTimeEq + Sized {
 /// The public key is held in its [expanded](ExpandedOffchainPublicKey) form, since a node signs
 /// with its own key constantly; the compact form is a borrow of a field and so stays free.
 #[derive(Clone, Debug)]
-pub struct OffchainKeypair(SecretValue<typenum::U32>, ExpandedOffchainPublicKey);
+pub struct OffchainKeypair(
+    SecretValue<typenum::U32>,
+    ExpandedOffchainPublicKey,
+    OffchainSigningMaterial,
+);
+
+/// What an Ed25519 signature needs besides the message, derived once from the keypair.
+///
+/// Both values are pure functions of the secret key: `expanded` is `SHA-512(secret)` (the
+/// clamped scalar and the nonce prefix of RFC 8032), `verifying` is the public key in the form
+/// the signing routine takes. Deriving them on every signature costs a SHA-512 and a point
+/// compression (a field inversion) that always give the same result.
+#[derive(Clone)]
+pub(crate) struct OffchainSigningMaterial {
+    /// `SHA-512(secret)`; zeroized on drop like the secret itself.
+    pub(crate) expanded: SecretValue<typenum::U64>,
+    /// Public key of the same keypair.
+    pub(crate) verifying: ed25519_dalek::VerifyingKey,
+}
+
+impl Debug for OffchainSigningMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OffchainSigningMaterial")
+            .finish_non_exhaustive()
+    }
+}
+
+impl OffchainSigningMaterial {
+    fn new(secret: &SecretValue<typenum::U32>, public: &ExpandedOffchainPublicKey) -> Self {
+        let mut expanded = SecretValue::<typenum::U64>::default();
+        expanded
+            .as_mut()
+            .copy_from_slice(Sha512::digest(secret.as_ref()).as_slice());
+        Self {
+            expanded,
+            // Taken from the SAME keypair, see `OffchainSignature::sign_message`.
+            verifying: ed25519_dalek::VerifyingKey::from(public.edwards),
+        }
+    }
+}
 
 impl Keypair for OffchainKeypair {
     type Public = OffchainPublicKey;
@@ -65,10 +104,12 @@ impl Keypair for OffchainKeypair {
     }
 
     fn from_secret(bytes: &[u8]) -> errors::Result<Self> {
-        Ok(Self(
-            bytes.try_into().map_err(|_| InvalidInputValue("bytes"))?,
-            (&OffchainPublicKey::from_privkey(bytes)?).try_into()?,
-        ))
+        let secret: SecretValue<typenum::U32> =
+            bytes.try_into().map_err(|_| InvalidInputValue("bytes"))?;
+        let public: ExpandedOffchainPublicKey =
+            (&OffchainPublicKey::from_privkey(bytes)?).try_into()?;
+        let signing = OffchainSigningMaterial::new(&secret, &public);
+        Ok(Self(secret, public, signing))
     }
 
     fn secret(&self) -> &SecretValue<typenum::U32> {
@@ -86,6 +127,11 @@ impl OffchainKeypair {
     /// Already computed, so this is free.
     pub fn public_expanded(&self) -> &ExpandedOffchainPublicKey {
         &self.1
+    }
+
+    /// The precomputed Ed25519 signing material of this keypair.
+    pub(crate) fn signing_material(&self) -> &OffchainSigningMaterial {
+        &self.2
     }
 }
 
