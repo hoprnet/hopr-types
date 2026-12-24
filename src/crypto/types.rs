@@ -167,7 +167,7 @@ impl HalfKey {
     /// Returns an error if the instance is a zero scalar.
     pub fn to_challenge(&self) -> Result<HalfKeyChallenge> {
         // This may return an error if the instance was deserialized (e.g., via serde) from a zero scalar
-        let pk = PublicKey::from_privkey(&self.0)?;
+        let pk = PublicKey::from_privkey_no_rerandomize(&self.0)?;
         let compressed: &[u8] = pk.as_ref();
         Ok(compressed.try_into()?)
     }
@@ -1114,6 +1114,78 @@ impl PublicKey {
         }
     }
 
+    /// Computes the public key from the given `private_key` like [`PublicKey::from_privkey`], but
+    /// without re-randomizing the `secp256k1` context after the call.
+    ///
+    /// [`secp256k1::PublicKey::from_secret_key`] re-blinds the thread's context after every call,
+    /// seeded with the secret key it was given, which costs more than the key derivation itself.
+    /// This variant blinds the thread's context once, with fresh random bytes on the first call
+    /// in that thread, and leaves it as it is afterwards. The multiplication is the same
+    /// constant-time one, under a blinding that is random per thread instead of new per call.
+    ///
+    /// Meant for secrets that are used for one multiplication only, such as the per-packet
+    /// proof-of-relay secrets ([`HalfKey`], [`Response`]). Do not use it for long-term keys.
+    ///
+    /// With the `rust-ecdsa` feature this is the same as [`PublicKey::from_privkey`].
+    pub fn from_privkey_no_rerandomize(private_key: &[u8]) -> Result<PublicKey> {
+        #[cfg(feature = "rust-ecdsa")]
+        {
+            Self::from_privkey(private_key)
+        }
+
+        #[cfg(not(feature = "rust-ecdsa"))]
+        {
+            use secp256k1::ffi::CPtr;
+
+            let sk = secp256k1::SecretKey::from_secret_bytes(
+                private_key
+                    .try_into()
+                    .map_err(|_| GeneralError::ParseError("private_key.len".into()))?,
+            )
+            .map_err(|_| GeneralError::ParseError("private_key".into()))?;
+
+            thread_local! {
+                static CONTEXT_BLINDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            // The context is per thread and starts out with libsecp256k1's fixed default blinding
+            // (this crate does not enable secp256k1's `rand` feature), so blind it once per thread.
+            if !CONTEXT_BLINDED.replace(true) {
+                secp256k1::rerandomize_global_context(&crate::crypto_random::random_bytes::<32>());
+            }
+
+            // SAFETY: `ctx` is the thread's context, valid for the duration of the closure, during
+            // which nothing else can borrow it mutably; `raw` is a plain byte buffer that
+            // `secp256k1_ec_pubkey_create` fills, and it is only read when the call reported
+            // success; `sk` is a valid secret key by construction of `SecretKey`.
+            #[allow(unsafe_code)]
+            let (res, raw) = unsafe {
+                let mut raw = secp256k1::ffi::PublicKey::new();
+                let res = secp256k1::with_raw_global_context(
+                    |ctx| {
+                        secp256k1::ffi::secp256k1_ec_pubkey_create(
+                            ctx.as_ptr(),
+                            &mut raw,
+                            sk.as_c_ptr(),
+                        )
+                    },
+                    None,
+                );
+                (res, raw)
+            };
+            if res != 1 {
+                return Err(CryptoError::InvalidPublicKey);
+            }
+            let pk = secp256k1::PublicKey::from(raw);
+            affine_point_from_bytes(&pk.serialize_uncompressed())
+                .and_then(|p| {
+                    NonIdentity::new(p)
+                        .into_option()
+                        .ok_or(CryptoError::InvalidPublicKey)
+                })
+                .map(Self::from)
+        }
+    }
+
     /// Converts the public key to an Ethereum address
     pub fn to_address(&self) -> Address {
         self.2
@@ -1288,7 +1360,7 @@ impl Response {
     /// Error is returned when this `Response` contains an invalid value.
     pub fn to_challenge(&self) -> Result<Challenge> {
         // This may return an error if the instance was deserialized (e.g., via serde) from a zero scalar
-        PublicKey::from_privkey(&self.0).map(|pk| Challenge(pk.into()))
+        PublicKey::from_privkey_no_rerandomize(&self.0).map(|pk| Challenge(pk.into()))
     }
 
     /// Derives the response from two half-keys.
@@ -1689,6 +1761,36 @@ mod tests {
     #[test]
     fn test_public_key_should_not_accept_identity() -> anyhow::Result<()> {
         PublicKey::try_from(AffinePoint::IDENTITY).expect_err("must fail for identity point");
+        Ok(())
+    }
+
+    #[test]
+    fn public_key_from_privkey_no_rerandomize_should_equal_from_privkey() -> anyhow::Result<()> {
+        assert_eq!(
+            PublicKey::from_privkey(&PRIVATE_KEY)?,
+            PublicKey::from_privkey_no_rerandomize(&PRIVATE_KEY)?
+        );
+        for _ in 0..100 {
+            let secret = crate::crypto_random::random_bytes::<32>();
+            assert_eq!(
+                PublicKey::from_privkey(&secret).ok(),
+                PublicKey::from_privkey_no_rerandomize(&secret).ok()
+            );
+        }
+
+        assert!(
+            PublicKey::from_privkey_no_rerandomize(&[0u8; 32]).is_err(),
+            "zero scalar"
+        );
+        assert!(
+            PublicKey::from_privkey_no_rerandomize(&[0xffu8; 32]).is_err(),
+            "scalar above the order"
+        );
+        assert!(
+            PublicKey::from_privkey_no_rerandomize(&[1u8; 31]).is_err(),
+            "wrong length"
+        );
+
         Ok(())
     }
 
