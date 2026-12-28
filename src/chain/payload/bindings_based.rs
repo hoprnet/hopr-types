@@ -177,6 +177,21 @@ fn approve_tx(spender: alloy::primitives::Address, amount: HoprBalance) -> Trans
     )
 }
 
+/// Creates a transaction that calls the contract `to` with `data` and sends it `value` (in wei).
+///
+/// Use this instead of building a [`TransactionRequest`] directly: the `use-bindings` feature
+/// changes that type, but not this function.
+pub fn contract_call(
+    to: Address,
+    value: crate::primitive::prelude::U256,
+    data: Vec<u8>,
+) -> TransactionRequest {
+    TransactionRequest::default()
+        .with_to(a2al(to))
+        .with_value(U256::from_be_bytes(value.to_be_bytes()))
+        .with_input(data)
+}
+
 fn transfer_tx<C: Currency>(destination: Address, amount: Balance<C>) -> TransactionRequest {
     let amount_u256 = U256::from_be_bytes(amount.amount().to_be_bytes());
     let tx = TransactionRequest::default();

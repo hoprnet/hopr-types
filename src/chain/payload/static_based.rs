@@ -568,6 +568,17 @@ impl TransactionRequest {
     }
 }
 
+/// Creates a transaction that calls the contract `to` with `data` and sends it `value` (in wei).
+///
+/// Use this instead of building a [`TransactionRequest`] directly: the `use-bindings` feature
+/// changes that type, but not this function.
+pub fn contract_call(to: Address, value: U256, data: Vec<u8>) -> TransactionRequest {
+    TransactionRequest::default()
+        .with_to(to.into())
+        .with_value(value.to_be_bytes())
+        .with_input(data)
+}
+
 // ─── EIP-1559 signing ─────────────────────────────────────────────────────
 
 #[async_trait::async_trait]

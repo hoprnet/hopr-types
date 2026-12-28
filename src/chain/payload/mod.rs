@@ -30,13 +30,17 @@ use crate::primitive::prelude::*;
 
 // Re-exports for the static implementation (only when bindings are absent).
 #[cfg(not(feature = "use-bindings"))]
-pub use static_based::{BasicPayloadGenerator, SafePayloadGenerator, TransactionRequest};
+pub use static_based::{
+    BasicPayloadGenerator, SafePayloadGenerator, TransactionRequest, contract_call,
+};
 
 // Re-exports for the bindings-based implementation (legacy / backward compat).
 #[cfg(feature = "use-bindings")]
 pub(crate) use bindings_based::KeyBindAndAnnouncePayload;
 #[cfg(feature = "use-bindings")]
-pub use bindings_based::{BasicPayloadGenerator, SafePayloadGenerator, TransactionRequest};
+pub use bindings_based::{
+    BasicPayloadGenerator, SafePayloadGenerator, TransactionRequest, contract_call,
+};
 
 type Result<T> = std::result::Result<T, crate::chain::errors::ChainTypesError>;
 
