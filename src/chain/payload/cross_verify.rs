@@ -635,3 +635,40 @@ fn paid_service_write_requires_safe_generator() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// RLP integers must not start with a zero byte, which `r` or `s` does in about 1% of signatures.
+#[tokio::test]
+async fn signature_with_leading_zero_byte() -> anyhow::Result<()> {
+    let key = ChainKeypair::from_secret(&PRIVATE_KEY_1)?;
+    let dest: Address = [0xab; Address::SIZE].into();
+    let (b_gen, s_gen) = basic_gens(&key);
+
+    // With this key and transaction, nonce 140 gives such an `s` and nonce 878 such an `r`.
+    for nonce in [140, 878] {
+        assert_signed_eq!(
+            "signature_with_leading_zero_byte",
+            b_gen.fund_channel(dest, HoprBalance::from(1000))?,
+            s_gen.fund_channel(dest, HoprBalance::from(1000))?,
+            nonce,
+            1,
+            &key
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn contract_call() -> anyhow::Result<()> {
+    let key = ChainKeypair::from_secret(&PRIVATE_KEY_1)?;
+    let to: Address = [0xab; Address::SIZE].into();
+
+    assert_signed_eq!(
+        "contract_call",
+        bindings_based::contract_call(to, 1000.into(), vec![0, 1, 2]),
+        static_based::contract_call(to, 1000.into(), vec![0, 1, 2]),
+        22,
+        1,
+        &key
+    );
+    Ok(())
+}

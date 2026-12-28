@@ -612,8 +612,8 @@ impl SignableTransaction for TransactionRequest {
             stream.begin_list(0); // access_list = []
             if with_sig {
                 stream.append(&y);
-                stream.append(&r.as_slice());
-                stream.append(&s.as_slice());
+                stream.append(&trim_be(r));
+                stream.append(&trim_be(s));
             }
             stream
         };
