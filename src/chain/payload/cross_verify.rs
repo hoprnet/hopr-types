@@ -649,7 +649,7 @@ async fn deregister_service_safe() -> anyhow::Result<()> {
         21,
         1,
         &key,
-        500_000
+        650_000
     );
     Ok(())
 }
@@ -706,7 +706,7 @@ async fn service_writes_basic() -> anyhow::Result<()> {
         25,
         1,
         &key,
-        500_000
+        650_000
     );
     Ok(())
 }

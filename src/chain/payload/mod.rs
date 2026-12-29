@@ -90,7 +90,7 @@ mod gas_limits {
     pub const DEREGISTER_NODE_BY_SAFE: u64 = 500_000;
     pub const REGISTER_SERVICE: u64 = 2_600_000;
     pub const UPDATE_SERVICE: u64 = 2_500_000;
-    pub const DEREGISTER_SERVICE: u64 = 500_000;
+    pub const DEREGISTER_SERVICE: u64 = 650_000;
     pub const DEPLOY_SAFE: u64 = 2_000_000;
 }
 
