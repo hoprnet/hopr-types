@@ -75,10 +75,33 @@ pub enum Erc777Payload {
     Curvy(CurvyErc777Payload),
 }
 
+/// Gas limit of the transaction created by each [`PayloadGenerator`] function.
+mod gas_limits {
+    pub const APPROVE: u64 = 300_000;
+    pub const TRANSFER: u64 = 300_000;
+    pub const SEND_ERC777: u64 = 500_000;
+    pub const ANNOUNCE: u64 = 750_000;
+    pub const FUND_CHANNEL: u64 = 300_000;
+    pub const CLOSE_INCOMING_CHANNEL: u64 = 350_000;
+    pub const INITIATE_OUTGOING_CHANNEL_CLOSURE: u64 = 300_000;
+    pub const FINALIZE_OUTGOING_CHANNEL_CLOSURE: u64 = 300_000;
+    pub const REDEEM_TICKET: u64 = 450_000;
+    pub const REGISTER_SAFE_BY_NODE: u64 = 300_000;
+    pub const DEREGISTER_NODE_BY_SAFE: u64 = 500_000;
+    pub const REGISTER_SERVICE: u64 = 2_600_000;
+    pub const UPDATE_SERVICE: u64 = 2_500_000;
+    pub const DEREGISTER_SERVICE: u64 = 500_000;
+    pub const DEPLOY_SAFE: u64 = 2_000_000;
+}
+
 /// Estimated gas parameters for a transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GasEstimation {
     /// Gas limit for the transaction.
+    ///
+    /// Used only when the transaction request has no gas limit of its own, as with
+    /// `contract_call`. The requests created by a [`PayloadGenerator`] set one, which takes
+    /// precedence over this value.
     ///
     /// Defaults to 10 000 000.
     pub gas_limit: u64,

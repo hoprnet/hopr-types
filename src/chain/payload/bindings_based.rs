@@ -50,6 +50,7 @@ use crate::chain::{
     payload,
     payload::{
         CurvyErc777Payload, Erc777Payload, GasEstimation, PayloadGenerator, SignableTransaction,
+        gas_limits,
     },
 };
 
@@ -59,8 +60,6 @@ fn a2al(
 ) -> hopr_bindings::exports::alloy::primitives::Address {
     hopr_bindings::exports::alloy::primitives::Address::from_slice(a.as_ref())
 }
-
-const DEFAULT_TX_GAS: u64 = 400_000;
 
 sol! {
     /// Mirrors the Solidity layout: (address, bytes32, bytes32, bytes32, string)
@@ -136,13 +135,14 @@ impl SignableTransaction for TransactionRequest {
         chain_keypair: &ChainKeypair,
     ) -> payload::Result<Box<[u8]>> {
         let max_gas = max_gas.unwrap_or_default();
+        let gas_limit = self.gas.unwrap_or(max_gas.gas_limit);
         let signer: EthereumWallet = PrivateKeySigner::from_slice(chain_keypair.secret().as_ref())
             .map_err(|e| SigningError(e.into()))?
             .into();
         let signed: TxEnvelope = self
             .nonce(nonce)
             .with_chain_id(chain_id)
-            .gas_limit(max_gas.gas_limit)
+            .gas_limit(gas_limit)
             .max_fee_per_gas(max_gas.max_fee_per_gas)
             .max_priority_fee_per_gas(max_gas.max_priority_fee_per_gas)
             .build(&signer)
@@ -306,7 +306,9 @@ impl PayloadGenerator for BasicPayloadGenerator {
     type TxRequest = TransactionRequest;
 
     fn approve(&self, spender: Address, amount: HoprBalance) -> payload::Result<Self::TxRequest> {
-        let tx = approve_tx(a2al(spender), amount).with_to(self.contract_addrs.token);
+        let tx = approve_tx(a2al(spender), amount)
+            .with_to(self.contract_addrs.token)
+            .with_gas_limit(gas_limits::APPROVE);
         Ok(tx)
     }
 
@@ -322,7 +324,9 @@ impl PayloadGenerator for BasicPayloadGenerator {
         } else {
             return Err(InvalidArguments("invalid currency"));
         };
-        let tx = transfer_tx(destination, amount).with_to(to);
+        let tx = transfer_tx(destination, amount)
+            .with_to(to)
+            .with_gas_limit(gas_limits::TRANSFER);
         Ok(tx)
     }
 
@@ -341,7 +345,8 @@ impl PayloadGenerator for BasicPayloadGenerator {
 
         Ok(TransactionRequest::default()
             .with_input(call_data)
-            .with_to(self.contract_addrs.token))
+            .with_to(self.contract_addrs.token)
+            .with_gas_limit(gas_limits::SEND_ERC777))
     }
 
     fn announce(
@@ -377,7 +382,8 @@ impl PayloadGenerator for BasicPayloadGenerator {
 
         Ok(TransactionRequest::default()
             .with_input(call_data)
-            .with_to(self.contract_addrs.token))
+            .with_to(self.contract_addrs.token)
+            .with_gas_limit(gas_limits::ANNOUNCE))
     }
 
     fn fund_channel(&self, dest: Address, amount: HoprBalance) -> payload::Result<Self::TxRequest> {
@@ -393,7 +399,8 @@ impl PayloadGenerator for BasicPayloadGenerator {
                 }
                 .abi_encode(),
             )
-            .with_to(self.contract_addrs.channels);
+            .with_to(self.contract_addrs.channels)
+            .with_gas_limit(gas_limits::FUND_CHANNEL);
         Ok(tx)
     }
 
@@ -409,7 +416,8 @@ impl PayloadGenerator for BasicPayloadGenerator {
                 }
                 .abi_encode(),
             )
-            .with_to(self.contract_addrs.channels);
+            .with_to(self.contract_addrs.channels)
+            .with_gas_limit(gas_limits::CLOSE_INCOMING_CHANNEL);
         Ok(tx)
     }
 
@@ -430,7 +438,8 @@ impl PayloadGenerator for BasicPayloadGenerator {
                 }
                 .abi_encode(),
             )
-            .with_to(self.contract_addrs.channels);
+            .with_to(self.contract_addrs.channels)
+            .with_gas_limit(gas_limits::INITIATE_OUTGOING_CHANNEL_CLOSURE);
         Ok(tx)
     }
 
@@ -451,7 +460,8 @@ impl PayloadGenerator for BasicPayloadGenerator {
                 }
                 .abi_encode(),
             )
-            .with_to(self.contract_addrs.channels);
+            .with_to(self.contract_addrs.channels)
+            .with_gas_limit(gas_limits::FINALIZE_OUTGOING_CHANNEL_CLOSURE);
         Ok(tx)
     }
 
@@ -467,12 +477,15 @@ impl PayloadGenerator for BasicPayloadGenerator {
 
         let tx = TransactionRequest::default()
             .with_input(redeemTicketCall { redeemable, params }.abi_encode())
-            .with_to(self.contract_addrs.channels);
+            .with_to(self.contract_addrs.channels)
+            .with_gas_limit(gas_limits::REDEEM_TICKET);
         Ok(tx)
     }
 
     fn register_safe_by_node(&self, safe_addr: Address) -> payload::Result<Self::TxRequest> {
-        let tx = register_safe_tx(safe_addr).with_to(self.contract_addrs.node_safe_registry);
+        let tx = register_safe_tx(safe_addr)
+            .with_to(self.contract_addrs.node_safe_registry)
+            .with_gas_limit(gas_limits::REGISTER_SAFE_BY_NODE);
         Ok(tx)
     }
 
@@ -500,7 +513,8 @@ impl PayloadGenerator for BasicPayloadGenerator {
                 Some(&metadata),
                 false,
             ))
-            .with_to(self.contract_addrs.service_registry))
+            .with_to(self.contract_addrs.service_registry)
+            .with_gas_limit(gas_limits::REGISTER_SERVICE))
     }
 
     fn update_service(
@@ -521,13 +535,15 @@ impl PayloadGenerator for BasicPayloadGenerator {
                 Some(&metadata),
                 true,
             ))
-            .with_to(self.contract_addrs.service_registry))
+            .with_to(self.contract_addrs.service_registry)
+            .with_gas_limit(gas_limits::UPDATE_SERVICE))
     }
 
     fn deregister_service(&self, service_type: ServiceType) -> payload::Result<Self::TxRequest> {
         Ok(TransactionRequest::default()
             .with_input(service_registry_call(service_type, self.me, None, false))
-            .with_to(self.contract_addrs.service_registry))
+            .with_to(self.contract_addrs.service_registry)
+            .with_gas_limit(gas_limits::DEREGISTER_SERVICE))
     }
 
     fn deploy_safe(
@@ -577,6 +593,7 @@ impl PayloadGenerator for BasicPayloadGenerator {
 
         let tx = TransactionRequest::default()
             .with_to(self.contract_addrs.token)
+            .with_gas_limit(gas_limits::DEPLOY_SAFE)
             .with_input(tx_payload);
         Ok(tx)
     }
@@ -623,7 +640,7 @@ impl PayloadGenerator for SafePayloadGenerator {
                 inner_payload,
             ))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::APPROVE);
 
         Ok(tx)
     }
@@ -662,7 +679,7 @@ impl PayloadGenerator for SafePayloadGenerator {
         let tx = TransactionRequest::default()
             .with_input(module_payload(to, value, inner_payload))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::TRANSFER);
 
         Ok(tx)
     }
@@ -687,7 +704,7 @@ impl PayloadGenerator for SafePayloadGenerator {
                 call_data,
             ))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS))
+            .with_gas_limit(gas_limits::SEND_ERC777))
     }
 
     fn announce(
@@ -728,7 +745,7 @@ impl PayloadGenerator for SafePayloadGenerator {
                 call_data,
             ))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS))
+            .with_gas_limit(gas_limits::ANNOUNCE))
     }
 
     fn fund_channel(&self, dest: Address, amount: HoprBalance) -> payload::Result<Self::TxRequest> {
@@ -754,7 +771,7 @@ impl PayloadGenerator for SafePayloadGenerator {
         let tx = TransactionRequest::default()
             .with_input(channels_payload(self.contract_addrs.channels, call_data))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::FUND_CHANNEL);
 
         Ok(tx)
     }
@@ -773,7 +790,7 @@ impl PayloadGenerator for SafePayloadGenerator {
         let tx = TransactionRequest::default()
             .with_input(channels_payload(self.contract_addrs.channels, call_data))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::CLOSE_INCOMING_CHANNEL);
 
         Ok(tx)
     }
@@ -797,7 +814,7 @@ impl PayloadGenerator for SafePayloadGenerator {
         let tx = TransactionRequest::default()
             .with_input(channels_payload(self.contract_addrs.channels, call_data))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::INITIATE_OUTGOING_CHANNEL_CLOSURE);
 
         Ok(tx)
     }
@@ -821,7 +838,7 @@ impl PayloadGenerator for SafePayloadGenerator {
         let tx = TransactionRequest::default()
             .with_input(channels_payload(self.contract_addrs.channels, call_data))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::FINALIZE_OUTGOING_CHANNEL_CLOSURE);
 
         Ok(tx)
     }
@@ -846,7 +863,7 @@ impl PayloadGenerator for SafePayloadGenerator {
         let tx = TransactionRequest::default()
             .with_input(channels_payload(self.contract_addrs.channels, call_data))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::REDEEM_TICKET);
 
         Ok(tx)
     }
@@ -854,7 +871,7 @@ impl PayloadGenerator for SafePayloadGenerator {
     fn register_safe_by_node(&self, safe_addr: Address) -> payload::Result<Self::TxRequest> {
         let tx = register_safe_tx(safe_addr)
             .with_to(self.contract_addrs.node_safe_registry)
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::REGISTER_SAFE_BY_NODE);
 
         Ok(tx)
     }
@@ -868,7 +885,7 @@ impl PayloadGenerator for SafePayloadGenerator {
                 .abi_encode(),
             )
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS);
+            .with_gas_limit(gas_limits::DEREGISTER_NODE_BY_SAFE);
 
         Ok(tx)
     }
@@ -888,7 +905,7 @@ impl PayloadGenerator for SafePayloadGenerator {
                 registration_burn,
             ))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS))
+            .with_gas_limit(gas_limits::REGISTER_SERVICE))
     }
 
     fn update_service(
@@ -906,7 +923,7 @@ impl PayloadGenerator for SafePayloadGenerator {
                 update_burn,
             ))
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS))
+            .with_gas_limit(gas_limits::UPDATE_SERVICE))
     }
 
     fn deregister_service(&self, service_type: ServiceType) -> payload::Result<Self::TxRequest> {
@@ -922,7 +939,7 @@ impl PayloadGenerator for SafePayloadGenerator {
                 .abi_encode(),
             )
             .with_to(a2al(self.module))
-            .with_gas_limit(DEFAULT_TX_GAS))
+            .with_gas_limit(gas_limits::DEREGISTER_SERVICE))
     }
 
     fn deploy_safe(
