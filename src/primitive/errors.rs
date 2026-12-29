@@ -19,3 +19,16 @@ pub enum GeneralError {
 
 /// Convenience type alias for `Result` with [`GeneralError`] as the error type.
 pub type Result<T> = core::result::Result<T, GeneralError>;
+
+/// Error returned when a value does not lie in the closed interval `[0.0, 1.0]`.
+#[derive(Error, Debug, Clone, Copy, PartialEq)]
+#[error("value {0} is not a probability in the closed interval [0.0, 1.0]")]
+pub struct ProbabilityError(pub(crate) f64);
+
+impl ProbabilityError {
+    /// Returns the rejected value.
+    #[must_use]
+    pub const fn value(self) -> f64 {
+        self.0
+    }
+}
