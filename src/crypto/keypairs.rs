@@ -53,7 +53,50 @@ pub trait Keypair: ConstantTimeEq + Sized {
 /// The public key is held in its [expanded](ExpandedOffchainPublicKey) form, since a node signs
 /// with its own key constantly; the compact form is a borrow of a field and so stays free.
 #[derive(Clone, Debug)]
-pub struct OffchainKeypair(SecretValue<typenum::U32>, ExpandedOffchainPublicKey);
+pub struct OffchainKeypair(
+    SecretValue<typenum::U32>,
+    ExpandedOffchainPublicKey,
+    OffchainSigningMaterial,
+);
+
+/// What an Ed25519 signature needs besides the message, derived once from the keypair.
+///
+/// Both values are pure functions of the secret key: `expanded` is the raw `SHA-512(secret)`,
+/// `verifying` is the public key in the form the signing routine takes. Deriving them on every
+/// signature costs a SHA-512 and a point compression (a field inversion) that always give the
+/// same result.
+///
+/// The digest is stored as it comes out of the hash: its first half becomes the signing scalar
+/// of RFC 8032 only once `ExpandedSecretKey::from_bytes` clamps and reduces it, which each
+/// signing call does; its second half is the nonce prefix.
+#[derive(Clone)]
+pub(crate) struct OffchainSigningMaterial {
+    /// `SHA-512(secret)`; zeroized on drop like the secret itself.
+    pub(crate) expanded: SecretValue<typenum::U64>,
+    /// Public key of the same keypair.
+    pub(crate) verifying: ed25519_dalek::VerifyingKey,
+}
+
+impl Debug for OffchainSigningMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OffchainSigningMaterial")
+            .finish_non_exhaustive()
+    }
+}
+
+impl OffchainSigningMaterial {
+    fn new(secret: &SecretValue<typenum::U32>, public: &ExpandedOffchainPublicKey) -> Self {
+        let mut expanded = SecretValue::<typenum::U64>::default();
+        expanded
+            .as_mut()
+            .copy_from_slice(Sha512::digest(secret.as_ref()).as_slice());
+        Self {
+            expanded,
+            // Taken from the SAME keypair, see `OffchainSignature::sign_message`.
+            verifying: ed25519_dalek::VerifyingKey::from(public.edwards),
+        }
+    }
+}
 
 impl Keypair for OffchainKeypair {
     type Public = OffchainPublicKey;
@@ -65,10 +108,12 @@ impl Keypair for OffchainKeypair {
     }
 
     fn from_secret(bytes: &[u8]) -> errors::Result<Self> {
-        Ok(Self(
-            bytes.try_into().map_err(|_| InvalidInputValue("bytes"))?,
-            (&OffchainPublicKey::from_privkey(bytes)?).try_into()?,
-        ))
+        let secret: SecretValue<typenum::U32> =
+            bytes.try_into().map_err(|_| InvalidInputValue("bytes"))?;
+        let public: ExpandedOffchainPublicKey =
+            (&OffchainPublicKey::from_privkey(bytes)?).try_into()?;
+        let signing = OffchainSigningMaterial::new(&secret, &public);
+        Ok(Self(secret, public, signing))
     }
 
     fn secret(&self) -> &SecretValue<typenum::U32> {
@@ -87,6 +132,11 @@ impl OffchainKeypair {
     pub fn public_expanded(&self) -> &ExpandedOffchainPublicKey {
         &self.1
     }
+
+    /// The precomputed Ed25519 signing material of this keypair.
+    pub(crate) fn signing_material(&self) -> &OffchainSigningMaterial {
+        &self.2
+    }
 }
 
 impl ConstantTimeEq for OffchainKeypair {
@@ -100,12 +150,9 @@ impl From<&OffchainKeypair> for curve25519_dalek::scalar::Scalar {
     /// This is required so that the secret keys used to generate Sphinx shared secrets
     /// correspond to the public keys we get from the Ed25519 peer ids.
     fn from(value: &OffchainKeypair) -> Self {
-        let mut h = Sha512::default();
-        h.update(&value.0);
-        let hash = h.finalize();
-
+        // `SHA-512(secret)` is held by the keypair's signing material, so it is not hashed again.
         let mut ret = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
-        ret.copy_from_slice(&hash[..32]);
+        ret.copy_from_slice(&value.2.expanded.as_ref()[..32]);
         x25519_scalar_from_bytes(&ret).unwrap() // cannot happen, secret always represents a valid scalar
     }
 }
@@ -317,6 +364,18 @@ mod tests {
     use subtle::ConstantTimeEq;
 
     use super::*;
+
+    #[test]
+    fn offchain_keypair_scalar_should_equal_the_one_hashed_from_the_secret() {
+        let kp = OffchainKeypair::random();
+
+        let hash = Sha512::digest(kp.secret().as_ref());
+        let mut bytes = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
+        bytes.copy_from_slice(&hash[..32]);
+        let expected = x25519_scalar_from_bytes(&bytes).unwrap();
+
+        assert_eq!(expected, curve25519_dalek::scalar::Scalar::from(&kp));
+    }
 
     #[test]
     fn test_offchain_keypair() {

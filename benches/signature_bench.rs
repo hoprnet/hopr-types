@@ -60,6 +60,27 @@ pub fn offchain_signature_bench(c: &mut Criterion) {
         b.iter(|| OffchainSignature::sign_message(&msg, &ck))
     });
 
+    // 33 acknowledgements fit into one acknowledgement packet
+    group.bench_function("offchain_signature_sign_33_one_by_one", |b| {
+        let ck = OffchainKeypair::random();
+        let msgs = (0..33u8)
+            .map(|i| Hash::create(&[&[i]]).as_ref().to_vec())
+            .collect::<Vec<_>>();
+        b.iter(|| {
+            msgs.iter()
+                .map(|m| OffchainSignature::sign_message(m, &ck))
+                .collect::<Vec<_>>()
+        })
+    });
+
+    group.bench_function("offchain_signature_sign_33_batched", |b| {
+        let ck = OffchainKeypair::random();
+        let msgs = (0..33u8)
+            .map(|i| Hash::create(&[&[i]]).as_ref().to_vec())
+            .collect::<Vec<_>>();
+        b.iter(|| OffchainSignature::sign_messages(&msgs, &ck))
+    });
+
     group.bench_function("offchain_signature_verify_hash", |b| {
         let ck = OffchainKeypair::random();
         let msg = Hash::create(&[b"test"]).as_ref().to_vec();
