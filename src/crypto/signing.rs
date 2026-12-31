@@ -74,9 +74,45 @@ impl EcdsaEngine for K256EcdsaSigningEngine {
     }
 }
 
+/// Number of signatures a thread makes with [`NativeEcdsaSigningEngine`] between two
+/// re-randomizations of its `secp256k1` context.
+///
+/// The re-randomization renews the blinding of the base-point multiplication of the secret
+/// nonce (`R = k·G`); the chain key itself only enters a signature through scalar arithmetic.
+/// The blinding is a defense in depth against side channels on top of the constant-time
+/// multiplication (leaked nonce bits reveal the key), and renewing it costs about as much as
+/// a signature. With this interval, at most that many nonce multiplications of a thread share
+/// one blinding. `1` re-randomizes before every signature.
+///
+/// Threat model: an attacker who can measure a side channel of that multiplication (timing,
+/// power, electromagnetic or microarchitectural leakage) on the machine that signs. The
+/// multiplication is constant-time either way; the blinding only makes what still leaks harder
+/// to combine across signatures, and with an interval above `1` up to that many signatures can
+/// be combined under one blinding. The seed is fresh random bytes, not the secret key XORed
+/// with the message as in `secp256k1`'s own signing call.
+///
+/// The cost of renewing is spread over the interval, so it falls as `1/interval`: about 6 % of
+/// a re-randomization per signature at 16, 3 % at 32 and 1.6 % at 64. Most of the saving is
+/// therefore reached well below 64; 64 is the value that was measured under load, smaller
+/// intervals were not measured separately.
+///
+/// The context is the thread's, so anything else that re-randomizes it on the same thread,
+/// such as [`PublicKey::from_privkey`], renews the blinding earlier. Do not count on that for
+/// the threads that process packets: the per-packet challenges are derived with
+/// [`PublicKey::from_privkey_no_rerandomize`], which leaves the context alone, so there this
+/// interval is the only periodic renewal.
+///
+/// On a debug build with the `fixed-rng` feature the random bytes are deterministic, and so is
+/// the blinding. That feature is for tests only and insecure as a whole.
+const SIGNATURES_PER_CONTEXT_RERANDOMIZATION: u32 = 64;
+const _: () = assert!(SIGNATURES_PER_CONTEXT_RERANDOMIZATION.is_power_of_two());
+
 /// ECDSA signing engine based on the fast [`secp256k1`](https://docs.rs/secp256k1/latest/secp256k1/) crate.
 ///
 /// The crate uses bindings to the Bitcoin secp256k1 C library.
+///
+/// Signing re-randomizes the thread's `secp256k1` context with fresh random bytes before the
+/// first signature of a thread and then before every 64th one, not after every signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeEcdsaSigningEngine;
 
@@ -85,10 +121,52 @@ impl EcdsaEngine for NativeEcdsaSigningEngine {
         let sk = secp256k1::SecretKey::from_secret_bytes(chain_keypair.secret().clone().into())
             .map_err(|_| CryptoError::InvalidInputValue("chain_keypair"))?;
 
-        let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
-            secp256k1::Message::from_digest(hash.into()),
-            &sk,
-        );
+        use secp256k1::ffi::CPtr;
+
+        thread_local! {
+            static SIGNATURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        // `RecoverableSignature::sign_ecdsa_recoverable` re-blinds the thread's context after
+        // every signature, seeded with the secret key XORed with the message, which costs about
+        // as much as the signature itself. Re-blind before the first signature of a thread and before
+        // every `SIGNATURES_PER_CONTEXT_RERANDOMIZATION`-th one after it instead, with fresh
+        // random bytes. The signature itself is the same RFC 6979 one.
+        // The counter advances only after the re-blinding has happened: if it panics and the
+        // panic is caught, the next signature on this thread tries again instead of running up
+        // to a whole interval on the old (or the fixed default) blinding.
+        let count = SIGNATURES.get();
+        if count.is_multiple_of(SIGNATURES_PER_CONTEXT_RERANDOMIZATION) {
+            secp256k1::rerandomize_global_context(&crate::crypto_random::random_bytes::<32>());
+        }
+        SIGNATURES.set(count.wrapping_add(1));
+
+        let msg = secp256k1::Message::from_digest(hash.into());
+        let mut raw = secp256k1::ffi::recovery::RecoverableSignature::new();
+        // SAFETY: `ctx` is the thread's context, valid for the duration of the closure, during
+        // which nothing else can borrow it mutably; `raw` is a plain byte buffer that
+        // `secp256k1_ecdsa_sign_recoverable` fills, and it is only read when the call reported
+        // success; `msg` is 32 bytes and `sk` a valid secret key by construction; the nonce
+        // function is libsecp256k1's RFC 6979 one, which takes no extra data.
+        #[allow(unsafe_code)]
+        let res = unsafe {
+            secp256k1::with_raw_global_context(
+                |ctx| {
+                    secp256k1::ffi::recovery::secp256k1_ecdsa_sign_recoverable(
+                        ctx.as_ptr(),
+                        &mut raw,
+                        msg.as_c_ptr(),
+                        sk.as_c_ptr(),
+                        secp256k1::ffi::secp256k1_nonce_function_rfc6979,
+                        std::ptr::null(),
+                    )
+                },
+                None,
+            )
+        };
+        if res != 1 {
+            return Err(CryptoError::CalculationError);
+        }
+        let sig = secp256k1::ecdsa::RecoverableSignature::from(raw);
         let (recid, sig) = sig.serialize_compact();
         Ok((sig, recid.to_u8()))
     }
@@ -471,6 +549,54 @@ mod tests {
 
     const PRIVATE_KEY: [u8; 32] =
         hex!("e17fe86ce6e99f4806715b0c9412f8dad89334bf07f72d5834207a9d8f19d7f8");
+
+    #[test]
+    fn native_chain_signatures_must_equal_the_reference_implementations() -> anyhow::Result<()> {
+        // In a new thread, so that the count starts at zero, and across several
+        // re-randomizations of the thread's context
+        std::thread::spawn(|| -> anyhow::Result<()> {
+            let kp = ChainKeypair::from_secret(&PRIVATE_KEY)?;
+            let sk = secp256k1::SecretKey::from_secret_bytes(PRIVATE_KEY)?;
+
+            // All signatures first: secp256k1's own function below re-randomizes the context
+            // after every call, which would leave no two of ours under one blinding.
+            let signatures = (0..(3 * SIGNATURES_PER_CONTEXT_RERANDOMIZATION + 2))
+                .map(|i| {
+                    let hash = Hash::create(&[&i.to_be_bytes()]);
+                    NativeEcdsaSigningEngine::sign_hash(&hash, &kp)
+                        .map(|signature| (hash, signature))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            for (i, (hash, signature)) in signatures.into_iter().enumerate() {
+                let (recid, reference) =
+                    secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+                        secp256k1::Message::from_digest(hash.into()),
+                        &sk,
+                    )
+                    .serialize_compact();
+                assert_eq!((reference, recid.to_u8()), signature, "secp256k1 at {i}");
+                assert_eq!(
+                    K256EcdsaSigningEngine::sign_hash(&hash, &kp)?,
+                    signature,
+                    "k256 at {i}"
+                );
+
+                assert!(NativeEcdsaSigningEngine::verify_hash(
+                    &signature,
+                    &hash,
+                    kp.public()
+                )?);
+                assert_eq!(
+                    kp.public(),
+                    &NativeEcdsaSigningEngine::recover_from_hash(&signature, &hash)?
+                );
+            }
+            Ok(())
+        })
+        .join()
+        .expect("signing thread must not panic")
+    }
 
     #[test]
     fn offchain_signatures_must_equal_the_reference_implementation() -> anyhow::Result<()> {
