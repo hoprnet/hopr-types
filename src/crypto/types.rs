@@ -449,6 +449,105 @@ pub struct OffchainPublicKey(
 pub struct ExpandedOffchainPublicKey {
     pub(crate) compact: OffchainPublicKey,
     pub(crate) edwards: EdwardsPoint,
+    /// Shared by all clones, so that a key handed out of a cache keeps one table.
+    multiples: std::sync::Arc<LazyMultiples>,
+}
+
+/// Fixed-base table of an [`ExpandedOffchainPublicKey`], built once the key has been multiplied
+/// [`LazyMultiples::USES_BEFORE_TABLE`] times.
+///
+/// The table holds multiples of a *public* point; nothing secret is stored in it.
+#[derive(Default)]
+struct LazyMultiples {
+    uses: std::sync::atomic::AtomicU32,
+    /// `Some(None)` once it was decided that this key gets no table (the table budget was spent).
+    table: std::sync::OnceLock<Option<Box<curve25519_dalek::edwards::EdwardsBasepointTable>>>,
+}
+
+/// Number of tables currently alive, over all keys.
+static LIVE_MULTIPLES_TABLES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+impl LazyMultiples {
+    /// Upper bound on the tables alive at once. A table is about 30 kB, so this bounds them to
+    /// about 8 MB however many keys a node multiplies.
+    const MAX_TABLES: usize = 256;
+    /// Multiplications of one key after which its table is built. Building a table costs about as
+    /// much as 25 of the multiplications it replaces and each use then saves more than half of
+    /// one (measured on a Xeon 8280: 1 ms to build, 41 µs against 18 µs per multiplication with
+    /// its compression), so a table pays for itself after about 45 uses; a key used fewer times
+    /// than this is not given one.
+    const USES_BEFORE_TABLE: u32 = 128;
+
+    fn table(
+        &self,
+        point: &EdwardsPoint,
+    ) -> Option<&curve25519_dalek::edwards::EdwardsBasepointTable> {
+        use std::sync::atomic::Ordering;
+
+        if let Some(table) = self.table.get() {
+            return table.as_deref();
+        }
+        if self.uses.fetch_add(1, Ordering::Relaxed) < Self::USES_BEFORE_TABLE {
+            return None;
+        }
+        self.table
+            .get_or_init(|| {
+                use curve25519_dalek::traits::BasepointTable;
+
+                // Take one table out of the budget, unless it is spent.
+                let mut live = LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed);
+                let reserved = loop {
+                    if live >= Self::MAX_TABLES {
+                        break false;
+                    }
+                    match LIVE_MULTIPLES_TABLES.compare_exchange_weak(
+                        live,
+                        live + 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break true,
+                        Err(now) => live = now,
+                    }
+                };
+
+                reserved.then(|| {
+                    Box::new(curve25519_dalek::edwards::EdwardsBasepointTable::create(
+                        point,
+                    ))
+                })
+            })
+            .as_deref()
+    }
+}
+
+impl Drop for LazyMultiples {
+    fn drop(&mut self) {
+        if let Some(Some(_)) = self.table.get() {
+            LIVE_MULTIPLES_TABLES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl ExpandedOffchainPublicKey {
+    /// Multiplies this public key (as an Edwards point) by `scalar`, in constant time with respect
+    /// to `scalar`.
+    ///
+    /// Returns the same point as `EdwardsPoint::from(self) * scalar`. Once this key (or any clone of
+    /// it) has been multiplied often enough, a table of its multiples is built and the
+    /// multiplication becomes a fixed-base one, which is two to three times cheaper. This is meant
+    /// for a sender deriving Sphinx shared secrets with the same relays for packet after packet.
+    ///
+    /// The table is built on the first multiplication after 128. At most 256 tables are alive at
+    /// once; a key that gets there while that budget is spent keeps the plain multiplication for
+    /// its lifetime.
+    pub fn mul_scalar(&self, scalar: &curve25519_dalek::scalar::Scalar) -> EdwardsPoint {
+        match self.multiples.table(&self.edwards) {
+            Some(table) => table * scalar,
+            None => self.edwards * scalar,
+        }
+    }
 }
 
 impl std::fmt::Debug for OffchainPublicKey {
@@ -507,6 +606,7 @@ impl TryFrom<&OffchainPublicKey> for ExpandedOffchainPublicKey {
         Ok(Self {
             compact: *value,
             edwards,
+            multiples: Default::default(),
         })
     }
 }
@@ -1625,7 +1725,8 @@ mod tests {
     fn offchain_public_key_has_expected_memory_footprint() {
         assert_eq!(32, OffchainPublicKey::SIZE, "serialized size");
         assert_eq!(32, size_of::<OffchainPublicKey>(), "in-memory size");
-        assert_eq!(192, size_of::<ExpandedOffchainPublicKey>(), "expanded size");
+        // The compact key, the Edwards point, and the pointer to the shared table of multiples.
+        assert_eq!(200, size_of::<ExpandedOffchainPublicKey>(), "expanded size");
     }
 
     #[test]
@@ -1689,6 +1790,110 @@ mod tests {
             (b"msg".as_slice(), signature),
             not_on_curve
         )]));
+
+        Ok(())
+    }
+
+    /// The table an expanded key builds after repeated use must not change a single product, also
+    /// for keys that are not in the prime-order subgroup and for the edge scalars. The same test
+    /// covers the table budget, because it is the only one that builds tables and the budget is
+    /// global.
+    #[test]
+    fn expanded_offchain_public_key_mul_scalar_matches_the_plain_multiplication()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        use curve25519_dalek::{constants::EIGHT_TORSION, scalar::Scalar};
+
+        use super::{LIVE_MULTIPLES_TABLES, LazyMultiples};
+
+        let random_scalar =
+            || Scalar::from_bytes_mod_order(crate::crypto_random::random_bytes::<32>());
+        let edge = [Scalar::ZERO, Scalar::ONE, -Scalar::ONE];
+        let uses = LazyMultiples::USES_BEFORE_TABLE as usize;
+
+        let base = ExpandedOffchainPublicKey::try_from(OffchainKeypair::random().public())?;
+        let live_before = LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed);
+
+        for (n, torsion) in EIGHT_TORSION.into_iter().enumerate() {
+            let compact = OffchainPublicKey::try_from(
+                (base.edwards + torsion).compress().as_bytes().as_slice(),
+            )?;
+            let key = ExpandedOffchainPublicKey::try_from(&compact)?;
+            let clone = key.clone();
+
+            assert!(
+                key.multiples.table.get().is_none(),
+                "no table before the key is used"
+            );
+
+            for i in 0..(uses + 8) {
+                let scalar = edge.get(i).copied().unwrap_or_else(random_scalar);
+                // Clones share the use count and the table.
+                let used = if i % 2 == 0 { &key } else { &clone };
+                let product = used.mul_scalar(&scalar);
+                // Compare the first uses, and all of them around and after the switch to the table.
+                if i < 8 || i + 4 >= uses {
+                    assert_eq!(
+                        product.compress(),
+                        (key.edwards * scalar).compress(),
+                        "multiplication {i} differs"
+                    );
+                }
+            }
+
+            assert!(
+                matches!(clone.multiples.table.get(), Some(Some(_))),
+                "the table must be in use after enough multiplications"
+            );
+            assert_eq!(
+                live_before + 1,
+                LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed),
+                "key {n}: one table is alive while the key is"
+            );
+            // Edge scalars again, now certainly through the table.
+            for scalar in edge {
+                assert_eq!(
+                    key.mul_scalar(&scalar).compress(),
+                    (key.edwards * scalar).compress()
+                );
+            }
+
+            drop(key);
+            assert_eq!(
+                live_before + 1,
+                LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed),
+                "a clone keeps the table alive"
+            );
+            drop(clone);
+            assert_eq!(
+                live_before,
+                LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed),
+                "the table's place in the budget is returned with the last clone"
+            );
+        }
+
+        // With the budget spent, a key gets no table and still multiplies correctly.
+        LIVE_MULTIPLES_TABLES.fetch_add(LazyMultiples::MAX_TABLES, Ordering::Relaxed);
+        let key = ExpandedOffchainPublicKey::try_from(OffchainKeypair::random().public())?;
+        for _ in 0..(uses + 4) {
+            let scalar = random_scalar();
+            assert_eq!(
+                key.mul_scalar(&scalar).compress(),
+                (key.edwards * scalar).compress()
+            );
+        }
+        assert!(
+            matches!(key.multiples.table.get(), Some(None)),
+            "no table once the budget is spent"
+        );
+        drop(key);
+        assert_eq!(
+            live_before + LazyMultiples::MAX_TABLES,
+            LIVE_MULTIPLES_TABLES.load(Ordering::Relaxed),
+            "a key without a table returns nothing to the budget"
+        );
+        LIVE_MULTIPLES_TABLES.fetch_sub(LazyMultiples::MAX_TABLES, Ordering::Relaxed);
 
         Ok(())
     }
