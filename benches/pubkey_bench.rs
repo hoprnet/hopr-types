@@ -4,9 +4,10 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use hopr_types::{
     crypto::{
         keypairs::Keypair,
-        prelude::{OffchainKeypair, OffchainPublicKey},
+        prelude::{OffchainKeypair, OffchainPublicKey, PublicKey},
         primitives::Curve25519CompressedPoint,
     },
+    crypto_random::random_bytes,
     primitive::traits::BytesRepresentable,
 };
 use libp2p_identity::PeerId;
@@ -58,6 +59,17 @@ pub fn offchain_public_key_bench(c: &mut Criterion) {
             Curve25519CompressedPoint::from_slice(OffchainKeypair::random().public().as_ref())
                 .expect("public key is always 32 bytes");
         b.iter(|| black_box(&compressed).decompress())
+    });
+
+    // secp256k1 re-randomizes its context after `from_privkey`; the second case leaves that out.
+    group.bench_function("public_key_from_privkey", |b| {
+        let secret = random_bytes::<32>();
+        b.iter(|| PublicKey::from_privkey(black_box(&secret)))
+    });
+
+    group.bench_function("public_key_from_privkey_no_rerandomize", |b| {
+        let secret = random_bytes::<32>();
+        b.iter(|| PublicKey::from_privkey_no_rerandomize(black_box(&secret)))
     });
 
     group.finish();
